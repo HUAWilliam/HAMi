@@ -144,6 +144,9 @@ data:
       runtimeClassName: "{{ .Values.devices.amd.runtimeClassName }}"
     vastai:
       resourceCountName: {{ .Values.devices.vastai.resourceCountName }}
+    ppu:
+      resourceCountName: {{ .Values.devices.ppu.resourceCountName }}
+      migResourcePrefix: {{ .Values.devices.ppu.migResourcePrefix }}
     biren:
       resourceCountName: {{ .Values.devices.biren.resourceCountName }}
     tecorigin:

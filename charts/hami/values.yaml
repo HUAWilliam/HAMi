@@ -719,6 +719,29 @@ devices:
     enabled: true
     # devices.tecorigin.customresources -- Additional resource-name strings managed by the scheduler extender when `devices.tecorigin.enabled` is true. Standard names are added automatically from the resource fields.
     customresources: []
+  ppu:
+    # -- Resource name for whole PPU cards reported by the Alibaba Cloud `ack-ppu-device-plugin`. A positive integer count allocates whole cards; `0` requests no device.
+    resourceCountName: "alibabacloud.com/ppu"
+    # -- Common prefix of every PPU MIG resource. Must extend `devices.ppu.resourceCountName` with `-`. A container may request one MIG spec (for example `alibabacloud.com/ppu-1u.2g24gb`) per pod; every container of the pod must request the same spec.
+    migResourcePrefix: "alibabacloud.com/ppu-"
+    # -- Add PPU resource names to the bundled kube-scheduler's extender configuration. Setting `false` retains the device configuration. `ack-ppu-device-plugin` must be installed separately.
+    enabled: true
+    # devices.ppu.customresources -- PPU MIG resource names managed by the scheduler extender when `devices.ppu.enabled` is true. Defaults to the official MIG spec list of ack-ppu-device-plugin v1.4.0 (M890P); extend it when Alibaba publishes new specs or the driver uses non-default partitions. A spec missing from this list falls outside HAMi management (see the HAMi PPU guide).
+    customresources:
+      - alibabacloud.com/ppu-1u.2g24gb
+      - alibabacloud.com/ppu-12u.2g24gb
+      - alibabacloud.com/ppu-16u.2g24gb
+      - alibabacloud.com/ppu-4u.1g12gb
+      - alibabacloud.com/ppu-8u.1g12gb
+      - alibabacloud.com/ppu-1u.4g48gb
+      - alibabacloud.com/ppu-2u.4g48gb
+      - alibabacloud.com/ppu-3u.4g48gb
+      - alibabacloud.com/ppu-4u.4g48gb
+      - alibabacloud.com/ppu-8u.4g48gb
+      - alibabacloud.com/ppu-16u.4g48gb
+      - alibabacloud.com/ppu-24u.4g48gb
+      - alibabacloud.com/ppu-32u.4g48gb
+      - alibabacloud.com/ppu-64u.4g48gb
   # Most devices.nvidia values are written to the generated device-config.yaml that
   # the scheduler and the device plugin read. When device-config.content is set, it
   # replaces that file and those values no longer reach either component.

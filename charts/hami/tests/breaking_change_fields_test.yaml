@@ -852,6 +852,79 @@ tests:
   - notMatchRegex:
       path: data["config.yaml"]
       pattern: "(?m)^\\s+name: example\\.com/biren\\-extra$"
+- it: registers ppu resources with empty customresources
+  template: scheduler/configmap.yaml
+  set:
+    devices.ppu.enabled: true
+    devices.ppu.resourceCountName: example.com/ppu-0
+    devices.ppu.customresources: []
+  asserts:
+  - matchRegex:
+      path: data["config.yaml"]
+      pattern: "(?m)^\\s+name: example\\.com/ppu\\-0$"
+  - notMatchRegex:
+      path: data["config.yaml"]
+      pattern: "(?s)name: example\\.com/ppu\\-0\\n.*name: example\\.com/ppu\\-0\\n"
+  - matchRegex:
+      path: data["config.yaml"]
+      pattern: "(?s)ignoredByScheduler: false\\n\\s+name: example\\.com/ppu\\-0\\n"
+- it: registers ppu resources with copied standard and additional customresources
+  template: scheduler/configmap.yaml
+  set:
+    devices.ppu.enabled: true
+    devices.ppu.resourceCountName: example.com/ppu-0
+    devices.ppu.customresources:
+    - example.com/ppu-0
+    - example.com/ppu-extra
+  asserts:
+  - matchRegex:
+      path: data["config.yaml"]
+      pattern: "(?m)^\\s+name: example\\.com/ppu\\-0$"
+  - notMatchRegex:
+      path: data["config.yaml"]
+      pattern: "(?s)name: example\\.com/ppu\\-0\\n.*name: example\\.com/ppu\\-0\\n"
+  - matchRegex:
+      path: data["config.yaml"]
+      pattern: "(?m)^\\s+name: example\\.com/ppu\\-extra$"
+  - notMatchRegex:
+      path: data["config.yaml"]
+      pattern: "(?s)name: example\\.com/ppu\\-extra\\n.*name: example\\.com/ppu\\-extra\\n"
+  - matchRegex:
+      path: data["config.yaml"]
+      pattern: "(?s)ignoredByScheduler: false\\n\\s+name: example\\.com/ppu\\-extra\\n"
+  - notMatchRegex:
+      path: data["config.yaml"]
+      pattern: "(?s)ignoredByScheduler: true\\n\\s+name: example\\.com/ppu\\-extra\\n"
+- it: registers ppu resources with disabled customresources
+  template: scheduler/configmap.yaml
+  set:
+    devices.ppu.enabled: false
+    devices.ppu.resourceCountName: example.com/ppu-0
+    devices.ppu.customresources:
+    - example.com/ppu-0
+    - example.com/ppu-extra
+  asserts:
+  - notMatchRegex:
+      path: data["config.yaml"]
+      pattern: "(?m)^\\s+name: example\\.com/ppu\\-0$"
+  - notMatchRegex:
+      path: data["config.yaml"]
+      pattern: "(?m)^\\s+name: example\\.com/ppu\\-extra$"
+- it: renders the ppu device config block
+  template: scheduler/device-configmap.yaml
+  set:
+    devices.ppu.resourceCountName: example.com/ppu-0
+    devices.ppu.migResourcePrefix: example.com/ppu-mig-
+  asserts:
+  - matchRegex:
+      path: data["device-config.yaml"]
+      pattern: "(?m)^    ppu:$"
+  - matchRegex:
+      path: data["device-config.yaml"]
+      pattern: "(?m)^      resourceCountName: example\\.com/ppu\\-0$"
+  - matchRegex:
+      path: data["device-config.yaml"]
+      pattern: "(?m)^      migResourcePrefix: example\\.com/ppu\\-mig\\-$"
 - it: renders an enabled migrated MetaX topology flag from a string
   template: scheduler/device-configmap.yaml
   set:

@@ -325,6 +325,15 @@ Returns a YAML list that can be used directly or converted to JSON via fromYaml 
 {{- $resources = append $resources (dict "name" . "ignoredByScheduler" true) -}}
 {{- end -}}
 {{- end -}}
+{{/* PPU resources. Whole cards and MIG instances are plain integer counts, so
+     kube-scheduler's node fit stays on: it is the second guard against
+     oversubscription next to HAMi's own bookkeeping. */}}
+{{- if .Values.devices.ppu.enabled -}}
+{{- $standardResources := list .Values.devices.ppu.resourceCountName -}}
+{{- range (concat $standardResources (.Values.devices.ppu.customresources | default (list)) | uniq) -}}
+{{- $resources = append $resources (dict "name" . "ignoredByScheduler" false) -}}
+{{- end -}}
+{{- end -}}
 {{/* AMD resources */}}
 {{- $resources = append $resources (dict "name" .Values.devices.amd.resourceMemoryPercentageName "ignoredByScheduler" true) -}}
 {{- range .Values.devices.amd.customresources -}}

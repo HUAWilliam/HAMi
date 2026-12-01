@@ -45,6 +45,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/metax"
 	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
+	"github.com/Project-HAMi/HAMi/pkg/device/ppu"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/tecorigin"
 	"github.com/Project-HAMi/HAMi/pkg/device/vastai"
@@ -144,7 +145,8 @@ type Config struct {
 	BirenConfig     biren.BirenConfig         `yaml:"biren"`
 	TecoConfig      tecorigin.TecoConfig      `yaml:"tecorigin"`
 	RemoteGPUConfig remotegpu.RemoteGPUConfig `yaml:"remotegpu"`
-	VNPUs           ascend.VNPUs              `yaml:"vnpus"`
+	PPUConfig        ppu.PPUConfig             `yaml:"ppu"`
+	VNPUs            ascend.VNPUs              `yaml:"vnpus"`
 }
 
 var (
@@ -306,6 +308,13 @@ func InitDevicesWithConfig(config *Config) error {
 			}
 			return remotegpu.InitRemoteGPUDevice(remoteGPUConfig), nil
 		}, config.RemoteGPUConfig},
+		{ppu.PPUDevice, ppu.PPUCommonWord, func(cfg any) (device.Devices, error) {
+			ppuConfig, ok := cfg.(ppu.PPUConfig)
+			if !ok {
+				return nil, fmt.Errorf("invalid configuration for %s", ppu.PPUCommonWord)
+			}
+			return ppu.InitPPUDevice(ppuConfig)
+		}, config.PPUConfig},
 	}
 
 	// Initialize all devices using the wrapped functions
@@ -358,6 +367,7 @@ func anyDeviceConfigured(config *Config) bool {
 		!reflect.DeepEqual(config.BirenConfig, biren.BirenConfig{}) ||
 		!reflect.DeepEqual(config.TecoConfig, tecorigin.TecoConfig{}) ||
 		!reflect.DeepEqual(config.RemoteGPUConfig, remotegpu.RemoteGPUConfig{}) ||
+		!reflect.DeepEqual(config.PPUConfig, ppu.PPUConfig{}) ||
 		len(config.VNPUs.Configs) > 0
 }
 
