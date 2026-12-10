@@ -76,6 +76,28 @@
 > ④ 实测：`ppu: 15`（卡 0 剔除）+ `ppu-28u.4g48gb: 2` 并存；
 > 整卡 Pod 分到卡 14（避开 MIG 卡 0）、MIG Pod 分到卡 0，
 > 并存 Running 无冲突（§7.4a）。
+>
+> v3.6 插件 v2.1 稳定性自愈 + aiast 协同验证（2026-12-10）：
+> ① 线上事故：v2 接管运行 ~40min 后整卡资源归零（`ppu: 0`，
+> MIG 资源正常）——kubelet 13:05:47 断开整卡 ListAndWatch 流
+> （日志 `ListAndWatch ended unexpectedly`），插件 handler 静默
+> 退出（无日志、无自愈），kubelet 断流后不重连、需插件重新
+> Register——双方死锁，channel 积压满，资源僵尸；
+> ② v2.1 修复：ListAndWatch 退出发信号 → **watchdog 自动
+> re-register**（指数退避 1s→30s，业界标准自愈模式）+
+> Update 清单去重（未变不推送）+ channel full/Error 级日志；
+> 单测 3 项新增（退出信号/stop 退出/Update 去重）；
+> ③ aiast（灵骏AI助手）协同三场景实测通过：故障隔离
+> （cordon + `aiph-unschedulable` 污点 → Pod Pending）/
+> 节点自愈（uncordon 后 20s 恢复调度）/**锁持有中驱逐
+> （pod 强删后后继 pod 5s 调度成功——无死锁**，HAMi 对
+> pod 删除事件及时清理锁/记账）；
+> ④ 灵骏组件评估：ack-ppu-exporter（K8s 版监控）与裸机
+> pg-exporter（DCGM 兼容指标导出 PPU）为风险 2 的生产验证
+> 工具——per-GI 静态指标（SM_CLOCK 按 `GPU_I_ID` 分裂）可用，
+> 动态指标（GPU_UTIL/FB_USED）在 MIG 卡缺失（与 device plugin
+> 同款 810E MIG device 层 API 缺失模式）；lingjun-cni/Netpila
+> 纯网络面正交；aiast 见 ③。
 
 ---
 
@@ -733,6 +755,53 @@ mounts/env 即 MIG 容器注入的唯一来源，责任边界清晰。
    无对齐锚点，根治需 HAMi 记 device 级分配（架构级改动，破坏与
    NVIDIA 模式一致性，代价大于收益）。缓解：单实例场景无实际
    影响（实测通过）；多实例场景靠监控对账。
+
+**v2.1 稳定性自愈（2026-12-10，线上事故修复）**：
+
+v2 接管模式运行 ~40min 后**整卡资源归零**（`ppu: 0`，MIG 资源
+正常），后续 Pod 全部 `Insufficient ppu` Pending。事故链：
+
+1. kubelet 在 13:05:47 断开整卡 ListAndWatch 流（v2 无日志，
+   kubelet 侧 `ListAndWatch ended unexpectedly`，原因未复现——
+   MIG 流与后续带 Allocate 负载的复测均未再断）；
+2. 插件 handler 走 `stream.Context().Done()` 静默 `return nil`；
+3. **kubelet 断流后不会重连**——必须插件重新 Register 才能重建
+   流；v2 无 re-register 逻辑 → 双方死锁；
+4. 枚举生产者每 10s 推 channel（容量 4）→ 断流 40s 后积满 →
+   `update channel full`（Warning 级被淹没）→ 资源状态僵尸
+   （kubelet 侧 endpoint unhealthy → capacity 0）。
+
+v2.1 修复（`plugin.go`）：
+
+- **watchdog re-register**：ListAndWatch 退出（任意路径）发
+  `lwExit` 信号 → watchdog 自动重新 Register（指数退避 1s→30s，
+  成功即止）——kubelet 收到 Register 重建 endpoint 与 ListAndWatch
+  流，自愈闭环（NVIDIA/AMD 官方插件同款模式）；
+- **Update 去重**：清单未变化跳过推送（`instancesEqual` 比较
+  DeviceID 列表），channel 不再无谓积压；
+- **日志升级**：ListAndWatch 退出/re-register/channel full 全部
+  Error 级（本次事故 Warning 淹没是教训）；
+- 单测 +3：`TestListAndWatchExitSignalsWatchdog`（ctx cancel 退出
+  发信号）、`TestListAndWatchExitOnStop`（stop 退出发信号）、
+  `TestUpdateSkipsUnchanged`（去重）。
+
+修复后实测：带 Allocate 负载的 aiast 三场景全过，资源稳定
+（`ppu: 15` + `ppu-28u.4g48gb: 2`），零断流零自愈触发（防线
+就位，触发即自愈）。
+
+**aiast（灵骏AI助手）协同验证（2026-12-10，v2.1 实测）**：
+
+aiast 故障自愈给节点加 `aiph-unschedulable` 污点 + cordon 并
+驱逐 Pod，自愈完成后恢复。HAMi 协同三场景：
+
+| 场景 | 操作 | 结果 |
+|---|---|---|
+| 故障隔离 | cordon + taint `aiph-unschedulable=true:NoSchedule` | Pod Pending（HAMi 调度器尊重污点）✓ |
+| 节点自愈 | uncordon + untaint | Pod 20s 内恢复 Running ✓ |
+| 锁持有中驱逐 | Pod A bind 后立即强删，Pod B 立即创建 | B **5s Running，无死锁**——HAMi 对 pod 删除事件清理锁/记账 ✓ |
+
+第三场景关键：确认 `HAMI_NODELOCK_EXPIRE` 锁不会因 Pod 被
+aiast 驱逐而残留（无需等 30s 过期）。
 
 ---
 

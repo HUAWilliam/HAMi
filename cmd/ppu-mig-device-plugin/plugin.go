@@ -30,6 +30,8 @@ type server struct {
 	mu        sync.RWMutex
 	instances []DeviceInstance
 	updates   chan []*dpapi.Device
+	// lwExit 在每次 ListAndWatch 退出时收到信号（容量 1，仅作事件触发）。
+	lwExit chan struct{}
 
 	listener net.Listener
 	grpcSrv  *grpc.Server
@@ -47,6 +49,7 @@ func newServer(resourceName, devDirPath string, instances []DeviceInstance) *ser
 		devDirPath:   devDirPath,
 		instances:    instances,
 		updates:      make(chan []*dpapi.Device, 4),
+		lwExit:       make(chan struct{}, 1),
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
 	}
@@ -71,16 +74,33 @@ func (s *server) instanceCount() int {
 }
 
 // Update 刷新实例清单并推送给 ListAndWatch 订阅者。
+// 清单未变化时跳过推送，避免无谓重发占满 channel。
 func (s *server) Update(instances []DeviceInstance) {
 	s.mu.Lock()
+	if instancesEqual(s.instances, instances) {
+		s.mu.Unlock()
+		return
+	}
 	s.instances = instances
 	devs := s.devicesLocked()
 	s.mu.Unlock()
 	select {
 	case s.updates <- devs:
 	default:
-		klog.Warningf("update channel full for %s, dropping update", s.resourceName)
+		klog.Errorf("update channel full for %s, dropping update (ListAndWatch dead? watchdog will re-register)", s.resourceName)
 	}
+}
+
+func instancesEqual(a, b []DeviceInstance) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].DeviceID() != b[i].DeviceID() {
+			return false
+		}
+	}
+	return true
 }
 
 // Serve 启动 gRPC server 并注册到 kubelet。返回后 server 已在服务。
@@ -110,8 +130,46 @@ func (s *server) Serve(ctx context.Context) error {
 		s.grpcSrv.Stop()
 		return fmt.Errorf("register %s: %w", s.resourceName, err)
 	}
+	go s.watchListAndWatch(ctx)
 	klog.Infof("serving %s on %s (%d devices)", s.resourceName, s.socketPath, s.instanceCount())
 	return nil
+}
+
+// watchListAndWatch 在 ListAndWatch 退出后自动重新注册到 kubelet。
+// kubelet 断开 ListAndWatch 后不会主动重连，必须由插件重新 Register
+// 才能重建流；否则 channel 积压、资源状态僵死（v2 实测 13:05:47 断流
+// 后 ppu 资源归零 40 分钟未自愈）。注册失败按指数退避重试。
+func (s *server) watchListAndWatch(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.lwExit:
+		}
+		klog.Errorf("ListAndWatch for %s exited; re-registering with kubelet", s.resourceName)
+		backoff := time.Second
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			regCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := s.registerWithKubelet(regCtx)
+			cancel()
+			if err == nil {
+				klog.Infof("re-registered %s with kubelet after ListAndWatch exit", s.resourceName)
+				break
+			}
+			klog.Errorf("re-register %s: %v (retry in %s)", s.resourceName, err, backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+		}
+	}
 }
 
 func (s *server) registerWithKubelet(ctx context.Context) error {
@@ -177,22 +235,32 @@ func deviceMounts(inst DeviceInstance) []*dpapi.Mount {
 }
 
 // ListAndWatch 周期推送设备清单。
+// 退出（kubelet 断流/stop）时发 lwExit 信号，由 watchdog 重新注册。
 func (s *server) ListAndWatch(_ *dpapi.Empty, stream dpapi.DevicePlugin_ListAndWatchServer) error {
+	defer func() {
+		select {
+		case s.lwExit <- struct{}{}:
+		default:
+		}
+	}()
 	s.mu.RLock()
 	devs := s.devicesLocked()
 	s.mu.RUnlock()
 	if err := stream.Send(&dpapi.ListAndWatchResponse{Devices: devs}); err != nil {
+		klog.Errorf("ListAndWatch %s: initial send: %v", s.resourceName, err)
 		return err
 	}
 	for {
 		select {
 		case devs := <-s.updates:
 			if err := stream.Send(&dpapi.ListAndWatchResponse{Devices: devs}); err != nil {
+				klog.Errorf("ListAndWatch %s: send update: %v", s.resourceName, err)
 				return err
 			}
 		case <-s.stop:
 			return nil
 		case <-stream.Context().Done():
+			klog.Errorf("ListAndWatch %s: context done: %v", s.resourceName, stream.Context().Err())
 			return nil
 		}
 	}
