@@ -726,7 +726,7 @@ devices:
     migResourcePrefix: "alibabacloud.com/ppu-"
     # -- Add PPU resource names to the bundled kube-scheduler's extender configuration. Setting `false` retains the device configuration. `ack-ppu-device-plugin` must be installed separately.
     enabled: true
-    # devices.ppu.customresources -- PPU MIG resource names managed by the scheduler extender when `devices.ppu.enabled` is true. Defaults to the official MIG spec list of ack-ppu-device-plugin v1.4.0 (M890P); extend it when Alibaba publishes new specs or the driver uses non-default partitions. A spec missing from this list falls outside HAMi management (see the HAMi PPU guide).
+    # devices.ppu.customresources -- PPU MIG resource names managed by the scheduler extender when `devices.ppu.enabled` is true. Defaults to the official MIG spec list of ack-ppu-device-plugin v1.4.0 (M890P) plus the default PPU-ZW810E partitions measured with ppu-smi (`28u.4g48gb` for the 4g48gb GPU instance, `64u.8g96gb` for the 8g96gb GPU instance); the plugin cannot enumerate MIG on ZW810E yet, so these entries take effect once it can. Extend the list when Alibaba publishes new specs, the driver uses non-default partitions, or finer compute-instance slices are measured. A spec missing from this list falls outside HAMi management (see the HAMi PPU guide).
     customresources:
       - alibabacloud.com/ppu-1u.2g24gb
       - alibabacloud.com/ppu-12u.2g24gb
@@ -742,6 +742,8 @@ devices:
       - alibabacloud.com/ppu-24u.4g48gb
       - alibabacloud.com/ppu-32u.4g48gb
       - alibabacloud.com/ppu-64u.4g48gb
+      - alibabacloud.com/ppu-28u.4g48gb
+      - alibabacloud.com/ppu-64u.8g96gb
   # Most devices.nvidia values are written to the generated device-config.yaml that
   # the scheduler and the device plugin read. When device-config.content is set, it
   # replaces that file and those values no longer reach either component.

@@ -120,9 +120,11 @@
   MIG 语义是**隔离而非超卖**：切分实例的算力与显存之和不超过整卡总量，实例间互不
   牵连，但**没有卡间互联**（多卡并行/张量并行不可用，见 §6.2）。
   （v3.3 实测注：上表为 M890P 档位。**810E** 实测 GPU instance 档位为
-  `4g48gb`（2 实例/卡）与 `8g96gb`（1 实例/卡），compute instance 档位
-  `28u.4g48gb`——均不在官方 14 种清单内；且 v1.4.0 插件在 810E 上枚举
-  MIG 设备失败，无法上报，见 §7.4 上游限制。）
+  `4g48gb`（2 实例/卡，Profile 5）与 `8g96gb`（1 实例/卡，Profile 3），
+  默认 compute instance 分别为 `28u.4g48gb`（Profile 9）与
+  `64u.8g96gb`（Profile 18）——均不在官方 14 种清单内，已补入
+  §6.8 决策 2 的 `customresources` 默认清单；且 v1.4.0 插件在 810E 上
+  枚举 MIG 设备失败，无法上报，见 §7.4 上游限制。）
   MIG 概念分两层：GPU instance（对应 `ppu-*` 资源，本文档处理对象）与
   Compute instance（GPU instance 内再细分，独占 CU、复用其他资源；官方文档标注
   "多数情况下只与第一层打交道"，其资源名格式未知，见 §6.7）。
@@ -516,7 +518,10 @@ resource 的"已分配 requests 之和 ≤ Allocatable"记账是准确的），�
 2. **MIG 规格清单静态化**：managedResources 是 kube-scheduler 启动配置，而 MIG
    规格集合动态可变（§2.1）。方案：values.yaml `devices.ppu.customresources`
    **默认预置阿里云官方组件文档公布的全部 14 种 MIG 规格**（§2.1 清单，
-   v1.4.0/M890P；chart 升级时随官方清单演进），非标切分或阿里新增规格时由
+   v1.4.0/M890P）**加 PPU-ZW810E 实测默认切分 2 种**（`28u.4g48gb`、
+   `64u.8g96gb`，§7.4 实测：插件升级支持 810E MIG 枚举后零改动接管；
+   档内更细的 compute 切分未实测，届时按实际 Allocatable 追加；
+   chart 升级时随官方清单演进），非标切分或阿里新增规格时由
    集群管理员增改并滚动重启 hami-scheduler（vastai/biren/tecorigin 同模式）。
    默认全量预置把漏配风险压缩到"官方未公布的新规格"一种情形，与决策 3 的
    漏配预警形成双保险。
@@ -623,10 +628,13 @@ ack-ppu-device-plugin **v1.4.0**（`--enable-topology`）；HAMi 本 commit
   registry 无更新版本 tag 可试；
 - 故 810E 上 **MIG Pod 端到端调度不可验证**（HAMi 侧识别与降级行为已由
   5' 单独验证正确）；全链路需 M890P 环境或插件升级后补验；
-- **810E 的 MIG 档位与 §2.1 官方清单（M890P）不同**：实测 compute
-  instance 规格 `28u.4g48gb` 不在预置 14 种清单中。若后续插件版本支持
-  810E MIG 上报，需按 §6.8 决策 2 同步扩充 `devices.ppu.customresources`
-  ——该预警场景首次实测成真。
+- **810E 的 MIG 档位与 §2.1 官方清单（M890P）不同**：实测默认 compute
+  instance 规格 `28u.4g48gb`（4g48gb GPU instance，Profile 9）与
+  `64u.8g96gb`（8g96gb GPU instance，Profile 18）均不在预置 14 种清单
+  中——该预警场景（§6.8 决策 2）首次实测成真。**已补入
+  `devices.ppu.customresources` 默认清单**：后续插件版本支持 810E MIG
+  上报后零改动接管；档内更细 compute 切分未实测，届时按实际
+  Allocatable 追加。
 
 **调优实测（运维建议）**：节点锁无外部释放方（awsneuron 同模式），
 同节点 PPU Pod 串行间隔 = `HAMI_NODELOCK_EXPIRE`（chart
