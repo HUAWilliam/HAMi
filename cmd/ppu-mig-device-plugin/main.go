@@ -14,12 +14,18 @@ import (
 	dpapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
-// manager 周期枚举 MIG 实例，为每种出现的资源规格维护一个 device plugin server。
+// manager 周期枚举卡与 MIG 实例，为每种出现的资源规格维护一个 device plugin server。
+//
+// 两种运行模式：
+//   - 补位模式（默认）：只上报 MIG 资源（与 ack-ppu-device-plugin 并存）；
+//   - 接管模式（--report-whole-cards）：整卡 + MIG 全量上报，
+//     MIG 已切的卡从整卡清单剔除（消除整卡/MIG 混布冲突），替代 ack 插件。
 type manager struct {
-	enumerator *Enumerator
-	prefix     string
-	devDirPath string
-	interval   time.Duration
+	enumerator       *Enumerator
+	prefix           string
+	devDirPath       string
+	interval         time.Duration
+	reportWholeCards bool
 
 	servers map[string]*server
 }
@@ -38,21 +44,46 @@ func (m *manager) run(ctx context.Context) {
 	}
 }
 
-// reconcile 枚举实例并为每种资源规格创建/更新 server。
+// reconcile 枚举并维护各资源 server。
 // 枚举失败时保留上次清单，避免 ppu-smi 抖动导致资源清零。
 func (m *manager) reconcile(ctx context.Context) {
-	instances, err := m.enumerator.ListComputeInstances(ctx)
+	cards, err := m.enumerator.ListCards(ctx)
 	if err != nil {
-		klog.Errorf("enumerate: %v, keeping %d known instance(s)", err, m.totalInstances())
+		klog.Errorf("enumerate cards: %v, keeping %d known instance(s)", err, m.totalInstances())
 		return
 	}
-	if len(instances) == 0 && len(m.servers) > 0 {
-		klog.Warning("no MIG compute instances found; zeroing known resources")
+	ciByPPU := map[int][]MigComputeInstance{}
+	if cis, err := m.enumerator.ListComputeInstances(ctx); err != nil {
+		klog.Warningf("enumerate compute instances: %v, MIG GI/CI env will be omitted this round", err)
+	} else {
+		ciByPPU = GroupByPPU(cis)
 	}
-	byResource := map[string][]MigComputeInstance{}
-	for _, inst := range instances {
-		byResource[inst.ResourceName(m.prefix)] = append(byResource[inst.ResourceName(m.prefix)], inst)
+
+	byResource := map[string][]DeviceInstance{}
+	for i := range cards {
+		card := cards[i]
+		if len(card.MIGs) == 0 {
+			if m.reportWholeCards {
+				byResource[(DeviceInstance{Card: card}).ResourceName(m.prefix)] = append(
+					byResource[(DeviceInstance{Card: card}).ResourceName(m.prefix)], DeviceInstance{Card: card})
+			}
+			continue
+		}
+		cis := ciByPPU[card.PPU]
+		for j := range card.MIGs {
+			inst := DeviceInstance{Card: card, MIG: &card.MIGs[j], GIID: -1}
+			// lci 输出与 -L 的 MIG 实例按序对齐（同源驱动枚举，实测一致）。
+			if j < len(cis) && cis[j].Spec == card.MIGs[j].Spec {
+				inst.GIID = cis[j].GIID
+				inst.CIID = cis[j].CIID
+			} else {
+				klog.Warningf("card %d MIG instance %d: lci alignment missing, omitting PPU_MIG_VISIBLE_DEVICES", card.PPU, j)
+			}
+			res := inst.ResourceName(m.prefix)
+			byResource[res] = append(byResource[res], inst)
+		}
 	}
+
 	for resName, insts := range byResource {
 		if srv, ok := m.servers[resName]; ok {
 			srv.Update(insts)
@@ -96,6 +127,7 @@ func main() {
 	devDir := flag.String("device-plugin-dir", dpapi.DevicePluginPath, "kubelet device plugin socket 目录")
 	prefix := flag.String("resource-prefix", "alibabacloud.com/", "extended resource 前缀")
 	interval := flag.Duration("enumerate-interval", 30*time.Second, "枚举间隔")
+	reportWhole := flag.Bool("report-whole-cards", false, "接管模式：整卡 + MIG 全量上报（MIG 已切卡从整卡清单剔除），替代 ack-ppu-device-plugin")
 	flag.Parse()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -109,17 +141,19 @@ func main() {
 	}()
 
 	m := &manager{
-		enumerator: &Enumerator{PPUSmiPath: *ppuSmiPath},
-		prefix:     *prefix,
-		devDirPath: *devDir,
-		interval:   *interval,
-		servers:    map[string]*server{},
+		enumerator:       &Enumerator{PPUSmiPath: *ppuSmiPath},
+		prefix:           *prefix,
+		devDirPath:       *devDir,
+		interval:         *interval,
+		reportWholeCards: *reportWhole,
+		servers:          map[string]*server{},
 	}
 	if _, err := os.Stat(*devDir); err != nil {
 		fmt.Fprintf(os.Stderr, "device plugin dir %s not accessible: %v\n", *devDir, err)
 		os.Exit(1)
 	}
-	klog.Infof("ppu-mig-device-plugin starting: ppu-smi=%s interval=%s prefix=%s", *ppuSmiPath, *interval, *prefix)
+	klog.Infof("ppu-mig-device-plugin starting: ppu-smi=%s interval=%s prefix=%s reportWholeCards=%t",
+		*ppuSmiPath, *interval, *prefix, *reportWhole)
 	m.run(ctx)
 	m.shutdown()
 	klog.Info("stopped")

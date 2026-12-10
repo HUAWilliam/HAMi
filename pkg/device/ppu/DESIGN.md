@@ -62,6 +62,20 @@
 > 自研插件正确补位；
 > ④ 遗留风险三条见 §7.4a（整卡/MIG 混布、env 约定未经 libcuda 验证、
 > HAMi 分配粒度为实例数）。
+>
+> v3.5 接管模式（2026-12-10，混布冲突消除）：
+> ① 插件升级 v2：`--report-whole-cards` 接管模式——整卡（非 MIG 卡）
+> + MIG 全量上报，**MIG 已切卡从整卡清单剔除**，替代
+> ack-ppu-device-plugin（DS 停用）；
+> ② 数据源升级：`ppu-smi -L` 单次枚举（卡清单 + MIG 实例
+> **MIG-uuid**——与 NVIDIA MIG UUID 格式完全一致），
+> `mig -lci` 对齐 GI/CI；
+> ③ env 注入双保险：`CUDA_VISIBLE_DEVICES=MIG-<uuid>`（NVIDIA
+> 惯例，CUDA 兼容层若支持直接生效）+
+> `PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>`（自研约定）；
+> ④ 实测：`ppu: 15`（卡 0 剔除）+ `ppu-28u.4g48gb: 2` 并存；
+> 整卡 Pod 分到卡 14（避开 MIG 卡 0）、MIG Pod 分到卡 0，
+> 并存 Running 无冲突（§7.4a）。
 
 ---
 
@@ -698,21 +712,27 @@ GI/CI 层 API）完整可用。逆向分析插件二进制确认失败 API 为
 设备挂载**完全依赖 device plugin 的 Allocate 响应**。自研插件的
 mounts/env 即 MIG 容器注入的唯一来源，责任边界清晰。
 
-**遗留风险**（评审关注）：
+**遗留风险**（v3.5 状态更新）：
 
-1. **整卡/MIG 混布冲突**：ack 插件 v1.4.0 在 810E 仍报整卡
-   `ppu: 16`（含已切 MIG 的卡 0）——HAMi 整卡调度可能把整卡 Pod 分到
-   卡 0 与 MIG Pod 冲突。缓解：MIG 启用期间不提交整卡任务；根治待
-   上游插件修复（MIG 模式卡应从整卡清单剔除）；
-2. **env 约定未验证**：本机无 CUDA 兼容层（无 libcuda/blaze），容器内
-   进程绑定具体 MIG 实例的驱动机制未验证——
-   `PPU_MIG_VISIBLE_DEVICES` 是对 NVIDIA MIG 惯例（MIG-uuid env）的
-   类比约定，驱动是否识别待带计算运行时的环境补验；
-3. **分配粒度**：HAMi 分配的粒度是"规格实例数"（注解
-   `-ppu-28u.4g48gb-1`），具体 device ID 由 kubelet 从插件清单选——
-   两者选择独立（多实例时容器 env 反映 kubelet 的选择而非 HAMi 的
-   注解）。单实例规格无影响；多实例场景需上层按 env 二次对齐或
-   插件侧实现 PreferredAllocation 联动。
+1. ~~**整卡/MIG 混布冲突**~~ **已解决（v3.5 接管模式）**：
+   插件 v2 `--report-whole-cards` 同时上报整卡 + MIG，MIG 已切卡
+   （卡 0）从整卡清单剔除；实测整卡 Pod 分到卡 14、MIG Pod 分到
+   卡 0，并存无冲突。ack-ppu-device-plugin DS 停用（v1.4.0 在
+   810E 只报整卡 16 张含 MIG 卡的缺陷被绕过）；
+2. **env 约定未验证（部分缓解）**：v3.5 升级为双保险注入——
+   `CUDA_VISIBLE_DEVICES=MIG-<uuid>`（`ppu-smi -L` 实测给出
+   `MIG-<uuid>` 格式实例 UUID，与 NVIDIA MIG 惯例完全对齐，PPU
+   为 NVML/CUDA 兼容架构，该变量被计算运行时识别的概率最大）+
+   `PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>`。本机为纯调度验证机
+   （`/root` 下 `compiler/container/pccl/pg1` 安装目录全空，无
+   libcuda/libblaze 计算栈），容器内绑定机制**无法本机验证**——
+   待灵骏集群（带计算运行时）补验；
+3. **分配粒度（维持，架构限制）**：K8s device plugin 协议无"外部
+   指定 device ID"通道；HAMi MIG 记账只记数量（注解
+   `-ppu-28u.4g48gb-1`，与 NVIDIA MIG 模式一致）。两层独立选择
+   无对齐锚点，根治需 HAMi 记 device 级分配（架构级改动，破坏与
+   NVIDIA 模式一致性，代价大于收益）。缓解：单实例场景无实际
+   影响（实测通过）；多实例场景靠监控对账。
 
 ---
 

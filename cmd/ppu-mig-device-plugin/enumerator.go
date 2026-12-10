@@ -11,50 +11,136 @@ import (
 	"strings"
 )
 
-// MigComputeInstance 描述一个已创建的 MIG compute instance。
-type MigComputeInstance struct {
-	PPU       int    // ppu-smi 枚举序号（卡号）
-	GIID      int    // GPU instance ID
-	CIID      int    // Compute instance ID
-	ProfileID int    // compute instance profile ID
-	Spec      string // 规格名，如 "28u.4g48gb"（已剥离 "MIG " 前缀）
-	Placement string // 形如 "0:28"
+// CardInfo 描述 ppu-smi -L 输出中的一张卡。
+type CardInfo struct {
+	PPU   int    // 卡号
+	Model string // 如 PPU-ZW810E
+	UUID  string // GPU-<uuid>
+	MIGs  []MIGInstance
 }
 
-// ResourceName 返回该实例对应的 K8s extended resource 名，如 alibabacloud.com/ppu-28u.4g48gb。
-func (m MigComputeInstance) ResourceName(prefix string) string {
-	return prefix + "ppu-" + strings.ToLower(m.Spec)
+// MIGInstance 描述卡上的一个 MIG 实例（-L 的 "MIG <spec>, Device <i>" 行）。
+type MIGInstance struct {
+	Spec   string // 如 28u.4g48gb（不含 "MIG " 前缀）
+	DevIdx int    // 卡内 MIG device index
+	UUID   string // MIG-<uuid>
+}
+
+// DeviceInstance 是上报给 device plugin 的统一设备实例（整卡或 MIG）。
+type DeviceInstance struct {
+	Card CardInfo
+	// MIG 为 nil 时表示整卡实例。
+	MIG  *MIGInstance
+	GIID int // 经 ppu-smi mig -lci 对齐得到，无对齐数据时为 -1
+	CIID int
+}
+
+// IsWhole 报告是否整卡实例。
+func (d DeviceInstance) IsWhole() bool { return d.MIG == nil }
+
+// ResourceName 返回 K8s extended resource 名：整卡为 <prefix>ppu，
+// MIG 为 <prefix>ppu-<spec>。
+func (d DeviceInstance) ResourceName(prefix string) string {
+	if d.IsWhole() {
+		return prefix + "ppu"
+	}
+	return prefix + "ppu-" + strings.ToLower(d.MIG.Spec)
 }
 
 // DeviceID 返回 device plugin 设备 ID。
-func (m MigComputeInstance) DeviceID() string {
-	return fmt.Sprintf("ppu%d-gi%d-ci%d", m.PPU, m.GIID, m.CIID)
+func (d DeviceInstance) DeviceID() string {
+	if d.IsWhole() {
+		return fmt.Sprintf("ppu%d", d.Card.PPU)
+	}
+	return fmt.Sprintf("ppu%d-gi%d-ci%d", d.Card.PPU, d.GIID, d.CIID)
 }
 
-// EnvValue 返回 PPU_MIG_VISIBLE_DEVICES 约定值 "ppu:gi:ci"。
-func (m MigComputeInstance) EnvValue() string {
-	return fmt.Sprintf("%d:%d:%d", m.PPU, m.GIID, m.CIID)
+// PPUDevicePath 返回该实例所在卡的设备节点路径。
+func (d DeviceInstance) PPUDevicePath() string {
+	return fmt.Sprintf("/dev/alixpu_ppu%d", d.Card.PPU)
 }
 
-// Enumerator 通过 ppu-smi 子进程枚举 MIG compute instances。
+// MigComputeInstance 描述 ppu-smi mig -lci 输出中的一行。
+type MigComputeInstance struct {
+	PPU       int
+	GIID      int
+	CIID      int
+	ProfileID int
+	Spec      string
+	Placement string
+}
+
+// Enumerator 通过 ppu-smi 子进程枚举卡与 MIG 实例。
 type Enumerator struct {
 	PPUSmiPath string
 }
 
-// ListComputeInstances 执行 `ppu-smi mig -lci` 并解析全部卡的 compute instances。
+// ListCards 执行 `ppu-smi -L` 解析卡清单（含每卡 MIG 实例与 UUID）。
+func (e *Enumerator) ListCards(ctx context.Context) ([]CardInfo, error) {
+	out, err := e.run(ctx, "-L")
+	if err != nil {
+		return nil, err
+	}
+	return ParseListPPUs(out), nil
+}
+
+// ListComputeInstances 执行 `ppu-smi mig -lci` 解析全部卡的 compute instances。
 func (e *Enumerator) ListComputeInstances(ctx context.Context) ([]MigComputeInstance, error) {
-	cmd := exec.CommandContext(ctx, e.PPUSmiPath, "mig", "-lci")
+	out, err := e.run(ctx, "mig", "-lci")
+	if err != nil {
+		return nil, err
+	}
+	return ParseComputeInstances(out), nil
+}
+
+func (e *Enumerator) run(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, e.PPUSmiPath, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("run %s mig -lci: %w: %s", e.PPUSmiPath, err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("run %s %s: %w: %s", e.PPUSmiPath, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
-	return ParseComputeInstances(stdout.String()), nil
+	return stdout.String(), nil
 }
 
-// fieldSplitter 按两个及以上连续空白切分字段（ppu-smi 表格列间为多空格，
-// 字段内如 "MIG 4g48gb" 只有单空格）。
+// ppu-smi -L 行格式（810E 实测）：
+//
+//	PPU 0: PPU-ZW810E (UUID: GPU-01def208-c271-031a-0000-0000c057db66)
+//	    MIG 28u.4g48gb, Device 0 (UUID: MIG-03d894e9-6bd1-457a-97f1-b9de7422ec97)
+var (
+	listPPUCardRe = regexp.MustCompile(`^PPU (\d+): (\S+) \(UUID: (GPU-[0-9a-fA-F-]+)\)$`)
+	listPPUMigRe  = regexp.MustCompile(`^MIG (\S+), Device (\d+) \(UUID: (MIG-[0-9a-fA-F-]+)\)$`)
+)
+
+// ParseListPPUs 解析 `ppu-smi -L` 输出。
+func ParseListPPUs(out string) []CardInfo {
+	var cards []CardInfo
+	scanner := bufio.NewScanner(strings.NewReader(out))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if m := listPPUCardRe.FindStringSubmatch(line); m != nil {
+			ppu, _ := strconv.Atoi(m[1])
+			cards = append(cards, CardInfo{PPU: ppu, Model: m[2], UUID: m[3]})
+			continue
+		}
+		if m := listPPUMigRe.FindStringSubmatch(line); m != nil {
+			if len(cards) == 0 {
+				continue
+			}
+			idx, _ := strconv.Atoi(m[2])
+			cards[len(cards)-1].MIGs = append(cards[len(cards)-1].MIGs, MIGInstance{
+				Spec:   m[1],
+				DevIdx: idx,
+				UUID:   m[3],
+			})
+		}
+	}
+	return cards
+}
+
+// ppu-smi mig -lci 数据行按两个及以上空白切列（实测 810E）。
 var fieldSplitter = regexp.MustCompile(`\s{2,}`)
 
 // ParseComputeInstances 解析 `ppu-smi mig -lci` 表格输出。
@@ -62,8 +148,6 @@ var fieldSplitter = regexp.MustCompile(`\s{2,}`)
 //
 //	| 0       0      MIG 28u.4g48gb          9        0         0:28    |
 //	| PPU | GPU Instance ID | Name | Profile ID | Instance ID | Placement |
-//
-// 表头、分隔线、标题行均通过"首字段必须是卡号"过滤。
 func ParseComputeInstances(out string) []MigComputeInstance {
 	var result []MigComputeInstance
 	scanner := bufio.NewScanner(strings.NewReader(out))
@@ -88,9 +172,7 @@ func ParseComputeInstances(out string) []MigComputeInstance {
 		if err != nil {
 			continue
 		}
-		name := strings.TrimSpace(fields[2])
-		name = strings.TrimPrefix(name, "MIG ")
-		name = strings.TrimSpace(name)
+		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(fields[2]), "MIG "))
 		if name == "" {
 			continue
 		}
@@ -102,15 +184,23 @@ func ParseComputeInstances(out string) []MigComputeInstance {
 		if err != nil {
 			continue
 		}
-		placement := strings.TrimSpace(fields[5])
 		result = append(result, MigComputeInstance{
 			PPU:       ppu,
 			GIID:      gi,
 			CIID:      ci,
 			ProfileID: profileID,
 			Spec:      name,
-			Placement: placement,
+			Placement: strings.TrimSpace(fields[5]),
 		})
 	}
 	return result
+}
+
+// GroupByPPU 把 compute instances 按卡号分组。
+func GroupByPPU(list []MigComputeInstance) map[int][]MigComputeInstance {
+	m := make(map[int][]MigComputeInstance, len(list))
+	for _, ci := range list {
+		m[ci.PPU] = append(m[ci.PPU], ci)
+	}
+	return m
 }

@@ -18,7 +18,7 @@ import (
 	dpapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 )
 
-// server 实现单个 MIG 资源规格的 device plugin server。
+// server 实现单个资源规格的 device plugin server。
 // 每个资源名（如 alibabacloud.com/ppu-28u.4g48gb）对应一个独立 socket。
 type server struct {
 	dpapi.UnimplementedDevicePluginServer
@@ -28,7 +28,7 @@ type server struct {
 	devDirPath   string
 
 	mu        sync.RWMutex
-	instances []MigComputeInstance
+	instances []DeviceInstance
 	updates   chan []*dpapi.Device
 
 	listener net.Listener
@@ -39,7 +39,7 @@ type server struct {
 	done chan struct{}
 }
 
-func newServer(resourceName, devDirPath string, instances []MigComputeInstance) *server {
+func newServer(resourceName, devDirPath string, instances []DeviceInstance) *server {
 	socketName := strings.ReplaceAll(resourceName, "/", "-") + ".sock"
 	return &server{
 		resourceName: resourceName,
@@ -54,17 +54,24 @@ func newServer(resourceName, devDirPath string, instances []MigComputeInstance) 
 
 func (s *server) devicesLocked() []*dpapi.Device {
 	devs := make([]*dpapi.Device, 0, len(s.instances))
-	for _, inst := range s.instances {
+	for i := range s.instances {
 		devs = append(devs, &dpapi.Device{
-			ID:     inst.DeviceID(),
+			ID:     s.instances[i].DeviceID(),
 			Health: dpapi.Healthy,
 		})
 	}
 	return devs
 }
 
+// instanceCount 返回当前实例数。
+func (s *server) instanceCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.instances)
+}
+
 // Update 刷新实例清单并推送给 ListAndWatch 订阅者。
-func (s *server) Update(instances []MigComputeInstance) {
+func (s *server) Update(instances []DeviceInstance) {
 	s.mu.Lock()
 	s.instances = instances
 	devs := s.devicesLocked()
@@ -103,7 +110,7 @@ func (s *server) Serve(ctx context.Context) error {
 		s.grpcSrv.Stop()
 		return fmt.Errorf("register %s: %w", s.resourceName, err)
 	}
-	klog.Infof("serving %s on %s (%d devices)", s.resourceName, s.socketPath, len(s.instances))
+	klog.Infof("serving %s on %s (%d devices)", s.resourceName, s.socketPath, s.instanceCount())
 	return nil
 }
 
@@ -116,8 +123,8 @@ func (s *server) registerWithKubelet(ctx context.Context) error {
 	defer conn.Close()
 	client := dpapi.NewRegistrationClient(conn)
 	req := &dpapi.RegisterRequest{
-		Version:     dpapi.Version,
-		Endpoint:    filepath.Base(s.socketPath),
+		Version:      dpapi.Version,
+		Endpoint:     filepath.Base(s.socketPath),
 		ResourceName: s.resourceName,
 	}
 	regCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -140,11 +147,33 @@ func (s *server) Stop() {
 	_ = os.Remove(s.socketPath)
 }
 
-// instanceCount 返回当前实例数。
-func (s *server) instanceCount() int {
+func (s *server) findInstance(id string) (DeviceInstance, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.instances)
+	for i := range s.instances {
+		if s.instances[i].DeviceID() == id {
+			return s.instances[i], true
+		}
+	}
+	return DeviceInstance{}, false
+}
+
+// deviceMounts 返回实例的设备节点挂载（整卡节点 + 控制设备）。
+func deviceMounts(inst DeviceInstance) []*dpapi.Mount {
+	return []*dpapi.Mount{
+		{
+			HostPath:      inst.PPUDevicePath(),
+			ContainerPath: inst.PPUDevicePath(),
+		},
+		{
+			HostPath:      "/dev/alixpu",
+			ContainerPath: "/dev/alixpu",
+		},
+		{
+			HostPath:      "/dev/alixpu_ctl",
+			ContainerPath: "/dev/alixpu_ctl",
+		},
+	}
 }
 
 // ListAndWatch 周期推送设备清单。
@@ -169,9 +198,12 @@ func (s *server) ListAndWatch(_ *dpapi.Empty, stream dpapi.DevicePlugin_ListAndW
 	}
 }
 
-// Allocate 返回 env 与挂载：整卡设备节点 + MIG 实例标识。
-// HAMi 场景下 HAMi 亦会 patch pod 挂载，重复挂载同一设备无害。
-func (s *server) Allocate(ctx context.Context, req *dpapi.AllocateRequest) (*dpapi.AllocateResponse, error) {
+// Allocate 返回挂载与 env：
+//   - 整卡实例：仅设备节点挂载；
+//   - MIG 实例：挂载 + CUDA_VISIBLE_DEVICES=MIG-<uuid>（NVIDIA MIG 惯例，
+//     CUDA 兼容层若支持直接生效）+ PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>
+//     （自研约定，GI/CI 经 lci 对齐缺失时省略）。
+func (s *server) Allocate(_ context.Context, req *dpapi.AllocateRequest) (*dpapi.AllocateResponse, error) {
 	resp := &dpapi.AllocateResponse{}
 	for _, cr := range req.ContainerRequests {
 		car := &dpapi.ContainerAllocateResponse{
@@ -183,38 +215,28 @@ func (s *server) Allocate(ctx context.Context, req *dpapi.AllocateRequest) (*dpa
 			if !ok {
 				return nil, fmt.Errorf("unknown device %q on %s", id, s.resourceName)
 			}
-			car.Envs["PPU_MIG_VISIBLE_DEVICES"] = inst.EnvValue()
-			car.Envs[fmt.Sprintf("PPU_MIG_GI_%s", id)] = strconv.Itoa(inst.GIID)
-			car.Envs[fmt.Sprintf("PPU_MIG_CI_%s", id)] = strconv.Itoa(inst.CIID)
-			car.Mounts = append(car.Mounts,
-				&dpapi.Mount{
-					HostPath:      fmt.Sprintf("/dev/alixpu_ppu%d", inst.PPU),
-					ContainerPath: fmt.Sprintf("/dev/alixpu_ppu%d", inst.PPU),
-				},
-				&dpapi.Mount{
-					HostPath:      "/dev/alixpu",
-					ContainerPath: "/dev/alixpu",
-				},
-				&dpapi.Mount{
-					HostPath:      "/dev/alixpu_ctl",
-					ContainerPath: "/dev/alixpu_ctl",
-				},
-			)
+			car.Mounts = append(car.Mounts, deviceMounts(inst)...)
+			if !inst.IsWhole() {
+				car.Envs["CUDA_VISIBLE_DEVICES"] = inst.MIG.UUID
+				if inst.GIID >= 0 {
+					car.Envs["PPU_MIG_VISIBLE_DEVICES"] = fmt.Sprintf("%d:%d:%d", inst.Card.PPU, inst.GIID, inst.CIID)
+				}
+			}
 		}
 		resp.ContainerResponses = append(resp.ContainerResponses, car)
 	}
 	return resp, nil
 }
 
-func (s *server) findInstance(id string) (MigComputeInstance, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, inst := range s.instances {
-		if inst.DeviceID() == id {
-			return inst, true
-		}
+// GetPreferredAllocation 全选请求的设备 ID（无拓扑偏好）。
+func (s *server) GetPreferredAllocation(_ context.Context, req *dpapi.PreferredAllocationRequest) (*dpapi.PreferredAllocationResponse, error) {
+	resp := &dpapi.PreferredAllocationResponse{}
+	for _, cr := range req.ContainerRequests {
+		resp.ContainerResponses = append(resp.ContainerResponses, &dpapi.ContainerPreferredAllocationResponse{
+			DeviceIDs: cr.MustIncludeDeviceIDs,
+		})
 	}
-	return MigComputeInstance{}, false
+	return resp, nil
 }
 
 // GetDevicePluginOptions 声明无需 PreStartContainer。
@@ -227,13 +249,18 @@ func (s *server) PreStartContainer(_ context.Context, _ *dpapi.PreStartContainer
 	return &dpapi.PreStartContainerResponse{}, nil
 }
 
-// GetPreferredAllocation 全选请求的设备 ID（无拓扑偏好）。
-func (s *server) GetPreferredAllocation(_ context.Context, req *dpapi.PreferredAllocationRequest) (*dpapi.PreferredAllocationResponse, error) {
-	resp := &dpapi.PreferredAllocationResponse{}
-	for _, cr := range req.ContainerRequests {
-		resp.ContainerResponses = append(resp.ContainerResponses, &dpapi.ContainerPreferredAllocationResponse{
-			DeviceIDs: cr.MustIncludeDeviceIDs,
-		})
+// parseDeviceIDPPU 从设备 ID 提取卡号（"ppu15..." → 15），供运维排障。
+func parseDeviceIDPPU(id string) (int, error) {
+	if !strings.HasPrefix(id, "ppu") {
+		return -1, fmt.Errorf("bad device id %q", id)
 	}
-	return resp, nil
+	rest := strings.TrimPrefix(id, "ppu")
+	num := rest
+	for i, r := range rest {
+		if r < '0' || r > '9' {
+			num = rest[:i]
+			break
+		}
+	}
+	return strconv.Atoi(num)
 }
