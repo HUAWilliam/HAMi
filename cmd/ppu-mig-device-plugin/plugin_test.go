@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -96,5 +97,78 @@ func TestListAndWatchExitOnStop(t *testing.T) {
 	case <-s.lwExit:
 	default:
 		t.Fatal("lwExit signal missing after stop exit")
+	}
+}
+
+func TestAllocateMultiMIGSameCard(t *testing.T) {
+	// 卡 0 切 2×28u.4g48gb（实机 810E 场景），一个容器请求两个实例。
+	card := CardInfo{PPU: 0, Model: "PPU-ZW810E", UUID: "GPU-01def208"}
+	mig0 := MIGInstance{Spec: "28u.4g48gb", DevIdx: 0, UUID: "MIG-aaa"}
+	mig1 := MIGInstance{Spec: "28u.4g48gb", DevIdx: 1, UUID: "MIG-bbb"}
+	s := newServer("alibabacloud.com/ppu-28u.4g48gb", t.TempDir(), []DeviceInstance{
+		{Card: card, MIG: &mig0, GIID: 0, CIID: 0},
+		{Card: card, MIG: &mig1, GIID: 4, CIID: 0},
+	})
+
+	resp, err := s.Allocate(context.Background(), &dpapi.AllocateRequest{
+		ContainerRequests: []*dpapi.ContainerAllocateRequest{
+			{DevicesIds: []string{"ppu0-gi0-ci0", "ppu0-gi4-ci0"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	car := resp.ContainerResponses[0]
+
+	// env 聚合为逗号分隔列表（多实例不被覆盖）。
+	if got := car.Envs["CUDA_VISIBLE_DEVICES"]; got != "MIG-aaa,MIG-bbb" {
+		t.Fatalf("CUDA_VISIBLE_DEVICES = %q, want MIG-aaa,MIG-bbb", got)
+	}
+	if got := car.Envs["PPU_MIG_VISIBLE_DEVICES"]; got != "0:0:0,0:4:0" {
+		t.Fatalf("PPU_MIG_VISIBLE_DEVICES = %q, want 0:0:0,0:4:0", got)
+	}
+
+	// 同卡多实例：/dev/alixpu_ppu0 各一次，共享项去重。
+	want := map[string]int{
+		"/dev/alixpu_ppu0": 1,
+		"/dev/alixpu":      1,
+		"/dev/alixpu_ctl":  1,
+	}
+	gotCount := map[string]int{}
+	for _, m := range car.Mounts {
+		gotCount[m.HostPath]++
+	}
+	if !reflect.DeepEqual(gotCount, want) {
+		t.Fatalf("mounts = %v, want %v", gotCount, want)
+	}
+}
+
+func TestAllocateMultiWholeCards(t *testing.T) {
+	// ppu: 2 —— 两张整卡进同一容器（Test2 场景），共享项须去重。
+	s := newServer("alibabacloud.com/ppu", t.TempDir(), mkWholeInstances(3))
+	resp, err := s.Allocate(context.Background(), &dpapi.AllocateRequest{
+		ContainerRequests: []*dpapi.ContainerAllocateRequest{
+			{DevicesIds: []string{"ppu1", "ppu2"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	car := resp.ContainerResponses[0]
+	if _, has := car.Envs["CUDA_VISIBLE_DEVICES"]; has {
+		t.Fatal("whole-card allocate must not inject MIG env")
+	}
+	want := map[string]int{
+		"/dev/alixpu_ppu1": 1,
+		"/dev/alixpu_ppu2": 1,
+		"/dev/alixpu":      1,
+		"/dev/alixpu_ctl":  1,
+	}
+	gotCount := map[string]int{}
+	for _, m := range car.Mounts {
+		gotCount[m.HostPath]++
+	}
+	if !reflect.DeepEqual(gotCount, want) {
+		t.Fatalf("mounts = %v, want %v", gotCount, want)
 	}
 }

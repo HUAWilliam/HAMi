@@ -268,9 +268,14 @@ func (s *server) ListAndWatch(_ *dpapi.Empty, stream dpapi.DevicePlugin_ListAndW
 
 // Allocate 返回挂载与 env：
 //   - 整卡实例：仅设备节点挂载；
-//   - MIG 实例：挂载 + CUDA_VISIBLE_DEVICES=MIG-<uuid>（NVIDIA MIG 惯例，
-//     CUDA 兼容层若支持直接生效）+ PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>
-//     （自研约定，GI/CI 经 lci 对齐缺失时省略）。
+//   - MIG 实例：挂载 + CUDA_VISIBLE_DEVICES=MIG-<uuid>[,...]（NVIDIA MIG
+//     惯例，多实例逗号分隔，CUDA 兼容层若支持直接生效）+
+//     PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>[,...]（自研约定，GI/CI
+//     经 lci 对齐缺失时省略）。
+//
+// 同容器多实例（多卡或多个同规格 MIG）时挂载按 (hostPath, containerPath)
+// 去重——/dev/alixpu 与 /dev/alixpu_ctl 对全部实例相同，重复项会导致
+// kubelet 生成冲突 volume。
 func (s *server) Allocate(_ context.Context, req *dpapi.AllocateRequest) (*dpapi.AllocateResponse, error) {
 	resp := &dpapi.AllocateResponse{}
 	for _, cr := range req.ContainerRequests {
@@ -278,17 +283,31 @@ func (s *server) Allocate(_ context.Context, req *dpapi.AllocateRequest) (*dpapi
 			Envs:   map[string]string{},
 			Mounts: []*dpapi.Mount{},
 		}
+		var migUUIDs, migCoords []string
+		seenMounts := map[string]bool{}
 		for _, id := range cr.DevicesIds {
 			inst, ok := s.findInstance(id)
 			if !ok {
 				return nil, fmt.Errorf("unknown device %q on %s", id, s.resourceName)
 			}
-			car.Mounts = append(car.Mounts, deviceMounts(inst)...)
-			if !inst.IsWhole() {
-				car.Envs["CUDA_VISIBLE_DEVICES"] = inst.MIG.UUID
-				if inst.GIID >= 0 {
-					car.Envs["PPU_MIG_VISIBLE_DEVICES"] = fmt.Sprintf("%d:%d:%d", inst.Card.PPU, inst.GIID, inst.CIID)
+			for _, m := range deviceMounts(inst) {
+				key := m.HostPath + ":" + m.ContainerPath
+				if !seenMounts[key] {
+					seenMounts[key] = true
+					car.Mounts = append(car.Mounts, m)
 				}
+			}
+			if !inst.IsWhole() {
+				migUUIDs = append(migUUIDs, inst.MIG.UUID)
+				if inst.GIID >= 0 {
+					migCoords = append(migCoords, fmt.Sprintf("%d:%d:%d", inst.Card.PPU, inst.GIID, inst.CIID))
+				}
+			}
+		}
+		if len(migUUIDs) > 0 {
+			car.Envs["CUDA_VISIBLE_DEVICES"] = strings.Join(migUUIDs, ",")
+			if len(migCoords) > 0 {
+				car.Envs["PPU_MIG_VISIBLE_DEVICES"] = strings.Join(migCoords, ",")
 			}
 		}
 		resp.ContainerResponses = append(resp.ContainerResponses, car)

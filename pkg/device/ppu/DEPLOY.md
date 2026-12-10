@@ -444,7 +444,15 @@ kubectl -n kube-system logs deploy/hami-scheduler --tail=20 | grep bound
 
 方式一 §1.6 的 1~6 条**全部适用**，另加：
 
-7. **MIG Pod 的设备挂载完全依赖自研插件**：HAMi 的 MIG 路径不
+7. **多实例请求支持**（实测）：
+   - `alibabacloud.com/ppu: N` → N 张整卡进同一容器；
+   - `alibabacloud.com/ppu-<spec>: N` → N 个同规格 MIG 实例进同一
+     容器；env 聚合为逗号列表
+     （`CUDA_VISIBLE_DEVICES=MIG-<uuid1>,MIG-<uuid2>`、
+     `PPU_MIG_VISIBLE_DEVICES=0:0:0,0:4:0`），共享设备节点
+     （`/dev/alixpu`、`/dev/alixpu_ctl`）只挂载一次；
+   - 资源耗尽时 HAMi 正确拒绝（记账精确到实例，无超卖）。
+8. **MIG Pod 的设备挂载完全依赖自研插件**：HAMi 的 MIG 路径不
    patch pod volumeMounts（与整卡路径不同），插件进程停止期间新建
    MIG Pod 无法获得设备节点（已运行的 Pod 不受影响）。
 8. **MIG 结构变更自动感知**：改切分（附录 A）后等待 1 个枚举周期

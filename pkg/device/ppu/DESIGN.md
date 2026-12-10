@@ -98,6 +98,21 @@
 > 动态指标（GPU_UTIL/FB_USED）在 MIG 卡缺失（与 device plugin
 > 同款 810E MIG device 层 API 缺失模式）；lingjun-cni/Netpila
 > 纯网络面正交；aiast 见 ③。
+>
+> v3.6b 多实例 Allocate 修复（2026-12-10，同日）：
+> ① 插件 Allocate 缺陷修复：多实例（`ppu-28u.4g48gb: 2` 等）
+> 进同一容器时 env 被最后一个实例**覆盖**（应为逗号列表）+
+> `/dev/alixpu`、`/dev/alixpu_ctl` 共享设备重复挂载——修复为
+> **env 聚合**（`CUDA_VISIBLE_DEVICES=MIG-<uuid1>,MIG-<uuid2>`、
+> `PPU_MIG_VISIBLE_DEVICES=0:0:0,0:4:0`）+ **mounts 按
+> (hostPath, containerPath) 去重**；单测 +2
+> （`TestAllocateMultiMIGSameCard` / `TestAllocateMultiWholeCards`）；
+> ② 多实例实测（810E，卡 0 双 MIG 全进一个容器）：Pod 2s
+> Running，env 双实例逗号聚合，共享设备各挂载一次；
+> ③ 记账与超卖复核：`Fit` 逐实例扣减
+> （`slices.Backward` 倒序遍历，注解后缀 `-<N>` 为**实例索引**
+> 而非数量，两条注解 = 两实例）——第二个 `: 2` 请求被 HAMi
+> 正确拒绝（`Insufficient ppu-28u.4g48gb`），**无超卖**。
 
 ---
 
