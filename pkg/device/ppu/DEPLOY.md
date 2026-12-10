@@ -1,84 +1,350 @@
 # PPU（阿里灵骏真武）HAMi 部署指南
 
-本文面向运维人员，覆盖 **HAMi PPU 后端 + 设备上报插件** 在灵骏 PPU 节点上的
-完整部署、验证与日常运维流程。设计与验收细节见同目录 [DESIGN.md](DESIGN.md)。
+本文面向运维人员，提供**两种部署方式**，每种方式从空白机（仅安装了 PPU
+驱动，无 K8s）开始，到业务 Pod 从 HAMi 调度 PPU 的完整教程。设计与
+验收细节见同目录 [DESIGN.md](DESIGN.md)。
 
-已实测机型：**PPU-ZW810E**（16 卡 × 98304MiB，Alibaba Cloud Linux 3，
-K8s v1.28.15，containerd 1.6.32，驱动 2.1.1-rbd225061717，ppu-smi v1.22）。
-M890P 走官方插件路径（§3.2），其余流程相同。
+## 如何选择部署方式
 
----
+| 机型 | 推荐方式 | 原因 |
+|---|---|---|
+| **PPU-ZW810E** | **方式二（自研插件）** | 官方 `ack-ppu-device-plugin` v1.4.0 为 M890P 发布，在 810E 上 MIG 枚举失败（`error getting mig device name handle: Not Found`），仅整卡可用；自研插件完整支持 810E 整卡 + MIG |
+| **M890P** | **方式一（官方插件）** | 官方插件原生支持 M890P 全部 14 种 MIG 规格 |
+| 两种插件间转换 | 见方式三 | 官方 ↔ 自研 插件切换教程 |
 
-## 1. 架构与组件分工
+已实测环境（方式二全程验证通过）：PPU-ZW810E（16 卡 × 98304MiB）、
+Alibaba Cloud Linux 3（内核 5.10.134）、驱动 2.1.1-rbd225061717、
+ppu-smi v1.22、K8s v1.28.15、containerd 1.6.32。
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ 业务 Pod（请求 alibabacloud.com/ppu 或 ppu-<mig-spec>）      │
-├─────────────────────────────────────────────────────────────┤
-│ HAMi（helm chart）                                           │
-│   hami-scheduler（extender：调度决策/锁/记账/quota）         │
-│   hami-webhook（pod 校验与改写）                             │
-├─────────────────────────────────────────────────────────────┤
-│ 设备上报层（二选一，见 §3）                                   │
-│   810E：自研 ppu-mig-device-plugin（接管模式，推荐）          │
-│   M890P：官方 ack-ppu-device-plugin（DS 部署）                │
-├─────────────────────────────────────────────────────────────┤
-│ 驱动层（机器自带，勿动）：ppu-smi + HGML + /dev/alixpu*      │
-└─────────────────────────────────────────────────────────────┘
-```
-
-**职责边界**：驱动负责设备与 MIG 切分；上报插件负责把设备变成 K8s Extended
-Resource 并在 Allocate 时挂载设备节点；HAMi 负责调度决策。三层缺一不可，
-但 HAMi 与官方/自研插件无部署顺序依赖。
-
-**无需安装**的组件（与调度无关）：ack-ppu-exporter（监控，建议装）、
-lingjun-cni（RDMA 机尾网络，多机训练才需要）、Netpila（灵骏托管版 ACK
-默认已有）、ack-lingjun-aiast（PAI 故障自愈，运维增强）。
+> **公共依赖**：两种方式都只依赖驱动自带的 `ppu-smi` 与
+> `/dev/alixpu_ppu<N>` 设备节点。以下组件**与 PPU 调度无关**、均不必
+> 安装：ack-ppu-exporter（监控）、lingjun-cni（RDMA 机尾网络）、
+> Netpila（灵骏托管版 ACK 默认已有）、ack-lingjun-aiast（PAI 故障自愈）。
 
 ---
+---
 
-## 2. 前置条件检查
+# 方式一：官方 ack-ppu-device-plugin（M890P 适用）
 
-在**每个 PPU 节点**上执行：
+## 1.1 前置检查（仅驱动，无 K8s 的空白机）
 
 ```bash
 # ① 驱动与 ppu-smi 正常（应列出全部 PPU 卡）
 ppu-smi -L
-# 预期：
-# PPU 0: PPU-ZW810E (UUID: GPU-...)
-# ...共 N 卡；MIG 已切的卡会带缩进的 MIG 行
+# 预期输出（MIG 已切的卡会多出缩进的 MIG 行）：
+# PPU 0: PPU-M890P (UUID: GPU-...)
+# ...共 N 卡
 
 # ② 设备节点存在
 ls /dev/alixpu_ppu0 /dev/alixpu /dev/alixpu_ctl
 
-# ③ K8s 节点 Ready
-kubectl get nodes
-
-# ④ kubelet device-plugin 目录存在（插件注册用）
-ls -ld /var/lib/kubelet/device-plugins/
+# ③ 机器可联网（安装 K8s 需拉取软件与镜像；离线环境按附录 B 准备）
 ```
 
-任一不满足先修机器；MIG 相关运维操作见 §5。
+## 1.2 搭建 K8s 集群（kubeadm + containerd + bridge CNI）
+
+**① 系统准备**：
+
+```bash
+# 关闭 swap（kubelet 要求）
+swapoff -a
+sed -ri 's/.*swap.*/#&/' /etc/fstab
+
+# 内核模块
+cat <<'EOF' > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+modprobe overlay && modprobe br_netfilter
+
+# sysctl
+cat <<'EOF' > /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sysctl --system
+```
+
+**② 安装 containerd（≥1.6）**：
+
+```bash
+yum install -y containerd
+mkdir -p /etc/containerd
+containerd config default > /etc/containerd/config.toml
+# systemd cgroup driver（K8s 1.28 必须）+ 国内 pause 镜像
+sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+sed -i 's#sandbox_image = .*#sandbox_image = "registry.aliyuncs.com/google_containers/pause:3.9"#' /etc/containerd/config.toml
+systemctl enable --now containerd
+```
+
+**③ 安装 kubeadm/kubelet/kubectl（v1.28，阿里云镜像源）**：
+
+```bash
+cat <<'EOF' > /etc/yum.repos.d/kubernetes.repo
+[kubernetes]
+name=Kubernetes
+baseurl=https://mirrors.aliyun.com/kubernetes-new/core/stable/v1.28/rpm/
+enabled=1
+gpgcheck=1
+gpgkey=https://mirrors.aliyun.com/kubernetes-new/core/stable/v1.28/rpm/repodata/repomd.xml.key
+EOF
+yum install -y kubelet kubeadm kubectl
+systemctl enable kubelet
+```
+
+**④ 初始化单节点集群**：
+
+```bash
+kubeadm init \
+  --image-repository registry.aliyuncs.com/google_containers \
+  --kubernetes-version v1.28.15 \
+  --pod-network-cidr=10.244.0.0/16 \
+  --service-cidr=10.96.0.0/12
+
+export KUBECONFIG=/etc/kubernetes/admin.conf   # 写入 /root/.bashrc 持久化
+# 单节点：允许业务 Pod 调度到 control-plane 节点
+kubectl taint nodes --all node-role.kubernetes.io/control-plane-
+```
+
+**⑤ 安装 bridge CNI**（验证机同款，零外部依赖；多节点组网可换
+Flannel/Calico，与本部署无关）：
+
+```bash
+mkdir -p /etc/cni/net.d
+cat <<'EOF' > /etc/cni/net.d/10-bridge.conflist
+{
+  "cniVersion": "1.0.0",
+  "name": "bridge",
+  "plugins": [
+    {
+      "type": "bridge", "bridge": "cni0", "isGateway": true, "ipMasq": true,
+      "ipam": {
+        "type": "host-local",
+        "ranges": [[{"subnet": "10.244.0.0/24"}]],
+        "routes": [{"dst": "0.0.0.0/0"}]
+      }
+    },
+    {"type": "portmap", "capabilities": {"portMappings": true}}
+  ]
+}
+EOF
+```
+
+**⑥ 验证集群**：
+
+```bash
+kubectl get nodes        # STATUS = Ready
+kubectl run test --image=registry.aliyuncs.com/google_containers/pause:3.9
+kubectl delete pod test
+```
+
+## 1.3 安装 HAMi
+
+**① 安装 helm**（已装跳过）：
+
+```bash
+curl -fsSL https://mirrors.huaweicloud.com/helm/v3.16.3/helm-v3.16.3-linux-amd64.tar.gz | tar zx
+mv linux-amd64/helm /usr/local/bin/
+```
+
+**② 编写 `ppu-values.yaml`**：
+
+```yaml
+devicePlugin:
+  enabled: false            # PPU 场景不用 HAMi 内置 NVIDIA device plugin
+
+scheduler:
+  nodeLockExpire: 30s       # 节点锁过期时间。默认 5m 表示同节点 PPU Pod
+                            # 背靠背串行间隔 5 分钟；生产按吞吐显式调小
+                            #（30s 实测背靠背间隔 33s，见 DESIGN.md §7.4）
+  # kube-scheduler 镜像与集群版本保持一致（国内源）
+  kubeScheduler:
+    image:
+      registry: registry.aliyuncs.com
+      repository: google_containers/kube-scheduler
+      tag: v1.28.15
+```
+
+> PPU 设备注册项 `devices.ppu`（chart 默认 `enabled: true`）无需改动：
+> `customresources` 已预置官方 M890P 全部 14 种 MIG 规格
+> （`ppu-1u.2g24gb` ~ `ppu-64u.4g48gb`）。自定义切分规格时才需追加。
+
+**③ 安装**（在 HAMi 源码根目录）：
+
+```bash
+helm upgrade --install hami ./charts/hami -n kube-system \
+  --create-namespace -f ppu-values.yaml
+```
+
+**④ 确认**：
+
+```bash
+kubectl -n kube-system get pods | grep hami     # scheduler/webhook Running
+# PPU 资源已注册进 kube-scheduler extender
+kubectl -n kube-system get cm | grep scheduler   # scheduler ConfigMap 存在
+```
+
+## 1.4 安装官方 ack-ppu-device-plugin
+
+**① 部署 DS**（`ack-ppu-device-plugin-ds.yaml`）：
+
+```yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ack-ppu-device-plugin
+  namespace: kube-system
+  labels:
+    app: ack-ppu-device-plugin
+spec:
+  selector:
+    matchLabels:
+      app: ack-ppu-device-plugin
+  template:
+    metadata:
+      labels:
+        app: ack-ppu-device-plugin
+    spec:
+      priorityClassName: system-node-critical
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: ppu-device-plugin
+        image: registry-cn-wulanchabu.ack.aliyuncs.com/acs/ppu-device-plugin:v1.4.0-8a13b6d4-topology-aliyun
+        command: ["/opt/run.sh"]
+        args: ["--enable-topology"]
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          privileged: true
+        volumeMounts:
+        - {mountPath: /var/lib/kubelet/device-plugins, name: device-plugin}
+        - {mountPath: /dev, name: dev}
+        - {mountPath: /sys, name: sys, readOnly: true}
+      volumes:
+      - {name: device-plugin, hostPath: {path: /var/lib/kubelet/device-plugins}}
+      - {name: dev, hostPath: {path: /dev}}
+      - {name: sys, hostPath: {path: /sys}}
+```
+
+```bash
+kubectl apply -f ack-ppu-device-plugin-ds.yaml
+```
+
+> 镜像仓库 `registry-cn-wulanchabu.ack.aliyuncs.com` 为阿里云 ACK
+> 专用仓库。非 ACK 环境拉取失败时，从任一可达的 ACK 集群
+> `docker/pull&save` 导出后导入本地（附录 B）。
+
+**② 验证资源上报**（≤60s）：
+
+```bash
+kubectl -n kube-system get ds ack-ppu-device-plugin   # DESIRED=READY
+kubectl get node -o jsonpath='{.items[0].status.allocatable}'
+# 预期含：
+#   "alibabacloud.com/ppu":"16"                # 整卡
+#   "alibabacloud.com/ppu-<spec>":"<count>"    # 已切的 MIG 规格（若有）
+```
+
+## 1.5 从 HAMi 调用（业务 Pod）
+
+**整卡 Pod**：
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ppu-whole-demo
+spec:
+  restartPolicy: Never
+  containers:
+  - name: main
+    image: <业务镜像>
+    resources:
+      limits:
+        alibabacloud.com/ppu: 1     # 1 = 单卡；2 = 独占两卡，以此类推
+```
+
+**MIG Pod**（要求节点已按附录 A 切分 MIG）：
+
+```yaml
+    resources:
+      limits:
+        alibabacloud.com/ppu-4g48gb: 1    # 规格 = MIG 切分的 CI 档位名
+```
+
+```bash
+kubectl get pod ppu-whole-demo -w    # 约 10~35s Running
+# HAMi 调度证据：hami-scheduler 日志 "Successfully bound"
+kubectl -n kube-system logs deploy/hami-scheduler --tail=20 | grep bound
+```
+
+## 1.6 调用注意事项
+
+1. **单容器单 MIG 规格**：一个容器只能请求一种 `ppu-<spec>` 资源；
+   Pod 内多个容器必须请求**同一规格**，否则被 hami-webhook 拒绝。
+2. **`ppu` 与 `ppu-<spec>` 不混用**：同一容器同时请求整卡与 MIG
+   资源会被拒绝（HAMi PPU 语义约束）。
+3. **规格必须先切分再请求**：规格未切分或不在
+   `devices.ppu.customresources` 清单内 → Pod 一直 Pending
+   （`insufficient alibabacloud.com/ppu-<spec>`），HAMi 识别失败
+   会优雅降级不抢占其他资源。
+4. **同节点串行**：同一节点的 PPU Pod 背靠背调度间隔 ≈
+   `scheduler.nodeLockExpire`（节点锁）。吞吐敏感务必调小该值。
+5. **不请求 PPU 资源的 Pod 完全不受影响**（不经过 HAMi）。
+6. **跨节点**：Pod 未指定 nodeSelector 时由 HAMi 在全部就绪 PPU
+   节点间选择；多节点部署时每台 PPU 节点重复 §1.2/§1.4。
+
+## 1.7 部署验收清单
+
+- [ ] `ppu-smi -L` 列出全部卡
+- [ ] `kubectl get nodes` 全部 Ready
+- [ ] hami-scheduler / hami-webhook Running
+- [ ] ack-ppu-device-plugin DS 就绪
+- [ ] 节点 Allocatable 出现 `alibabacloud.com/ppu`
+- [ ] 整卡 Pod Running + `Successfully bound`
+- [ ] MIG Pod Running（如已切分）
 
 ---
+---
 
-## 3. 部署设备上报层（先于或后于 HAMi 均可）
+# 方式二：自研 ppu-mig-device-plugin（PPU-ZW810E 适用，推荐）
 
-### 3.1 路径 A：810E —— 自研插件接管模式（推荐）
+> 与方式一的差异只有 §2.4（设备上报层）：自研插件以 systemd 进程
+> 运行，同时接管**整卡 + MIG** 上报（官方插件在 810E 上 MIG 枚举
+> 失败且整卡清单不剔除 MIG 卡，存在混布冲突）。
+> 其余步骤（K8s/HAMi/调用）与方式一相同，为自包含完整重复。
 
-> 官方 `ack-ppu-device-plugin` v1.4.0 为 M890P 发布，在 810E 上 MIG
-> 枚举失败（`error getting mig device name handle: Not Found`，HGML
-> MIG device 层 API 810E 缺失）。自研插件绕过该层，直接解析
-> `ppu-smi`（GI/CI 层 API 在 810E 完整可用），并同时接管整卡上报，
-> 消除整卡/MIG 混布冲突。
+## 2.1 前置检查（仅驱动，无 K8s 的空白机）
+
+```bash
+ppu-smi -L                                        # 列出全部 810E 卡
+ls /dev/alixpu_ppu0 /dev/alixpu /dev/alixpu_ctl   # 设备节点在位
+# 如需 MIG，按附录 A 切分（可在装完 K8s 后再做）
+```
+
+## 2.2 搭建 K8s 集群（kubeadm + containerd + bridge CNI）
+
+与 **§1.2 完全相同**，逐步执行 §1.2 ① ~ ⑥（系统准备 → containerd →
+kubeadm/kubelet/kubectl → init → bridge CNI → 验证）。
+
+## 2.3 安装 HAMi
+
+与 **§1.3 完全相同**（helm 安装 → `ppu-values.yaml` →
+`helm upgrade --install` → 确认）。
+
+> `devices.ppu.customresources` 默认清单**已含 810E 实测规格**
+> `ppu-28u.4g48gb` 与 `ppu-64u.8g96gb`（4g48gb/8g96gb GPU instance
+> 的默认 compute instance 切分），810E 无需修改。
+
+## 2.4 编译安装自研插件（与方式一的唯一差异）
 
 **① 编译**（任一 Go ≥1.27 环境；国内需 GOPROXY）：
 
 ```bash
-cd /path/to/hami
+cd /path/to/HAMi
 export GOPROXY=https://goproxy.cn,direct
 go build -o /usr/local/bin/ppu-mig-device-plugin ./cmd/ppu-mig-device-plugin
-go test ./cmd/ppu-mig-device-plugin/   # 9 项单测应全过
+go test ./cmd/ppu-mig-device-plugin/     # 9 项单测应全部通过
 ```
 
 **② systemd 守护**（`/etc/systemd/system/ppu-mig-device-plugin.service`）：
@@ -106,145 +372,33 @@ systemctl enable --now ppu-mig-device-plugin
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--report-whole-cards` | off | **接管模式**：整卡 + MIG 全量上报，MIG 已切卡自动从整卡清单剔除。810E 必开（替代官方插件） |
-| `--enumerate-interval` | 30s | 枚举周期。实机 10s（MIG 变更更快反映到节点资源） |
+| `--report-whole-cards` | off | **接管模式**：整卡 + MIG 全量上报，MIG 已切卡自动从整卡清单剔除。810E 必开，替代官方插件 |
+| `--enumerate-interval` | 30s | 枚举周期（实测 10s，MIG 变更快反映到节点资源） |
 | `--ppu-smi` | /usr/bin/ppu-smi | ppu-smi 路径 |
 | `--resource-prefix` | alibabacloud.com/ | 资源名前缀，须与 HAMi values 一致 |
 | `--device-plugin-dir` | /var/lib/kubelet/device-plugins | kubelet 插件注册目录 |
 
-**③ 确认官方插件已停用**（接管模式不与之并存）：
+**③ 确认官方插件不存在**（接管模式不与官方插件并存，会双重上报）：
 
 ```bash
-kubectl -n kube-system delete ds ack-ppu-device-plugin   # 若在
+kubectl -n kube-system get ds ack-ppu-device-plugin 2>/dev/null && \
+  kubectl -n kube-system delete ds ack-ppu-device-plugin
 ```
 
-**④ 验证上报**（≤30s 内生效）：
+**④ 验证资源上报**（≤40s = 1 枚举周期 + kubelet 同步）：
 
 ```bash
-systemctl status ppu-mig-device-plugin     # active (running)
-journalctl -u ppu-mig-device-plugin -f     # 应看到：
+systemctl status ppu-mig-device-plugin       # active (running)
+journalctl -u ppu-mig-device-plugin -n 5
+# 预期日志（示例：卡 0 已切 MIG，其余 15 卡整卡）：
 # serving alibabacloud.com/ppu on .../alibabacloud.com-ppu.sock (15 devices)
 # serving alibabacloud.com/ppu-28u.4g48gb on ... (2 devices)
 
 kubectl get node -o jsonpath='{.items[0].status.allocatable}'
-# 预期含 "alibabacloud.com/ppu":"15" 与 "alibabacloud.com/ppu-28u.4g48gb":"2"
-# （数字随 MIG 切分状态变化，MIG 已切卡数 = 整卡数被剔除数）
+# 预期含："alibabacloud.com/ppu":"15" 与 "alibabacloud.com/ppu-28u.4g48gb":"2"
 ```
 
-### 3.2 路径 B：M890P —— 官方插件
-
-```bash
-kubectl -n kube-system apply -f ack-ppu-device-plugin.yaml   # 官方 DS，镜像随 ACK 提供
-kubectl -n kube-system get ds ack-ppu-device-plugin
-```
-
-官方插件同时上报整卡（`alibabacloud.com/ppu`）与 MIG 规格资源，
-本模式下**不要**部署自研插件。
-
----
-
-## 4. 部署 HAMi（helm）
-
-**① 安装 chart**（在能访问集群的运维机）：
-
-```bash
-helm repo add hami https://project-hami.github.io/HAMi   # 或使用本地 chart 目录
-helm upgrade --install hami hami/hami -n kube-system --create-namespace \
-  -f ppu-values.yaml
-```
-
-**② 最小 values**（`ppu-values.yaml`；完整字段见
-`charts/hami/values.yaml` 与 README）：
-
-```yaml
-devicePlugin:
-  enabled: false        # PPU 场景不用 HAMi 内置 device plugin
-
-scheduler:
-  nodeLockExpire: 30s   # 节点锁过期。默认 5m 意味着同节点串行调
-                        # 度间隔 5min，生产按吞吐显式调小（实测 30s
-                        # 下背靠背调度间隔 33s，见 DESIGN.md §7.4）
-  # 以下镜像按环境调整（离线环境预先推送仓库）
-  kubeScheduler:
-    image:
-      registry: registry.aliyuncs.com
-      repository: google_containers/kube-scheduler
-      tag: v1.28.15     # 须与集群 kube-apiserver 次版本一致
-```
-
-PPU 设备注册项 `devices.ppu`（chart 默认已启用）：
-
-| 字段 | 默认值 | 说明 |
-|---|---|---|
-| `enabled` | true | 把 PPU 资源加入 kube-scheduler extender 的 managedResources |
-| `resourceCountName` | alibabacloud.com/ppu | 整卡资源名 |
-| `customresources` | 预置清单 | MIG 规格清单，**已含 810E 实测规格** `ppu-28u.4g48gb`、`ppu-64u.8g96gb`（4g48gb/8g96gb GPU instance 的默认 compute instance 切分） |
-
-> **规格不在清单 = 不受 HAMi 管理**（Pod 直接 Pending，原因码
-> `insufficient alibabacloud.com/ppu-<spec>`）。若驱动层做了非默认切分，
-> 把新规格资源名追加进 `customresources` 后 `helm upgrade`。
-> 注意：kube-scheduler extender 的 managedResources 只在**scheduler
-> 重启**时读取，upgrade 后确认 hami-scheduler 与 kube-scheduler Pod
-> 已重建。
-
-**③ 确认部署**：
-
-```bash
-helm -n kube-system list                        # deployed
-kubectl -n kube-system get pods | grep hami     # scheduler/webhook Running
-# extender 管理的资源已注册（ignoredByScheduler: false）
-kubectl -n kube-system get cm hami-scheduler-configmap -o yaml | grep -A2 ppu
-```
-
----
-
-## 5. MIG 切分运维操作（810E）
-
-**切分/取消切分前必须释放设备占用**（驱动要求独占），标准流程：
-
-```bash
-# ① 停监控 exporter（其持有 /dev/alixpu_ppu* 的 fd）
-systemctl stop gpu_exporter
-
-# ② 停官方设备插件（若走路径 B）——它会持有设备 fd
-kubectl -n kube-system delete ds ack-ppu-device-plugin
-# 路径 A 的自研插件只调用 ppu-smi 子进程，不持有设备 fd，可不停；
-# 但 MIG 结构变化期间建议重启以立即刷新资源：
-# systemctl restart ppu-mig-device-plugin
-
-# ③ 轮询等待设备 fd 释放（实测约 35s）
-while fuser /dev/alixpu_ppu0 2>/dev/null; do sleep 5; done
-
-# ④ MIG 操作（示例：把卡 0 切成 2 个 4g48gb GPU instance + 各 1 个 CI）
-ppu-smi -mig 1 -i 0                    # enable MIG
-ppu-smi mig -cgi 4g48gb,4g48gb -C      # 创建 2×GI（默认各带 1×28u.4g48gb CI）
-
-# 常用查询
-ppu-smi -L                             # 卡清单 + MIG 实例（含 MIG-uuid）
-ppu-smi mig -lgi                       # GPU instances
-ppu-smi mig -lci                       # compute instances（GI/CI 编号）
-
-# ⑤ 恢复监控与插件
-systemctl start gpu_exporter
-# （路径 A 插件每 10s 自动重枚举，无需干预；确认见下）
-
-# ⑥ 确认资源变化已上报（≤1 枚举周期 + 30s kubelet 同步）
-kubectl get node -o jsonpath='{.items[0].status.allocatable}'
-```
-
-**810E 实测 MIG 档位**（`ppu-smi mig -cgi <spec> -C`）：
-
-| GPU instance（GI） | 每卡上限 | 默认 compute instance（CI） |
-|---|---|---|
-| `4g48gb` | 2 | `28u.4g48gb`（×1，可细分） |
-| `8g96gb` | 1 | `64u.8g96gb`（×1，可细分） |
-
-CI 细分档：4g48gb GI 下可切 `28u.4g48gb`；8g96gb GI 下可切
-`64u.8g96gb`。资源名规则：`alibabacloud.com/ppu-<ci-spec>`。
-
----
-
-## 6. 业务验证
+## 2.5 从 HAMi 调用（业务 Pod）
 
 **整卡 Pod**：
 
@@ -252,19 +406,18 @@ CI 细分档：4g48gb GI 下可切 `28u.4g48gb`；8g96gb GI 下可切
 apiVersion: v1
 kind: Pod
 metadata:
-  name: ppu-whole-test
+  name: ppu-whole-demo
 spec:
   restartPolicy: Never
   containers:
   - name: main
-    image: <任意可用镜像>
-    command: ["sleep", "600"]
+    image: <业务镜像>
     resources:
       limits:
-        alibabacloud.com/ppu: 1     # 整卡；2 = 独占两卡
+        alibabacloud.com/ppu: 1
 ```
 
-**MIG Pod**（单容器单规格，容器内所有请求须同规格）：
+**MIG Pod**：
 
 ```yaml
     resources:
@@ -272,110 +425,209 @@ spec:
         alibabacloud.com/ppu-28u.4g48gb: 1
 ```
 
-**验证要点**：
-
 ```bash
-kubectl get pod ppu-whole-test -w          # 约 10~35s Running
-kubectl describe node <node> | grep -A5 Allocated
-# HAMi 记账：Allocated resources 应含 ppu
-
-# 整卡：HAMi 注解记录节点+数量
-kubectl get pod ppu-whole-test -o jsonpath='{.metadata.annotations}' | grep hami
-# hami.io/bind-time / vgpu-node 等注解存在
-
-# MIG：绑定注解格式
+kubectl get pod ppu-whole-demo -w
+kubectl -n kube-system logs deploy/hami-scheduler --tail=20 | grep bound
+# MIG Pod 绑定注解格式：
 # "hami.io/ppu-devices-allocated": "<node>-ppu-28u.4g48gb-1,ppu-28u.4g48gb,0,0"
-# hami-scheduler 日志出现 "Successfully bound"
-
-# 容器内设备注入（MIG Pod）：
-#   env: CUDA_VISIBLE_DEVICES=MIG-<uuid>（NVIDIA MIG 惯例）
-#        PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>（自研约定）
-#   挂载: /dev/alixpu_ppu<N> + /dev/alixpu + /dev/alixpu_ctl
 ```
 
-**调度行为速查**（实测，DESIGN.md §7.4）：
+**MIG Pod 容器内注入**（自研插件 Allocate 返回）：
 
-| 请求 | 行为 |
+| 项 | 值 |
 |---|---|
-| `ppu: 1` 与 `ppu: 2` | 计数请求，`ppu: 2` 独占 2 卡 |
-| `ppu: 16`（超节点容量） | Pending，正常 |
-| MIG Pod 遇规格不存在 | Pending，HAMi 优雅降级 |
-| 同节点背靠背调度 | 串行，间隔 ≈ `nodeLockExpire`（30s 配置实测 33s） |
-| 节点摘除后恢复 | 插件 15s 内重新注册，资源恢复 |
-| Pod 被 aiast 驱逐/强删 | 锁与记账即时清理，后继 Pod 约 5s 调度（无死锁） |
+| env `CUDA_VISIBLE_DEVICES` | `MIG-<uuid>`（NVIDIA MIG 惯例，`ppu-smi -L` 的实例 UUID，与 NVIDIA 格式完全一致） |
+| env `PPU_MIG_VISIBLE_DEVICES` | `<ppu>:<gi>:<ci>`（自研约定） |
+| 挂载 | `/dev/alixpu_ppu<N>` + `/dev/alixpu` + `/dev/alixpu_ctl` |
+
+## 2.6 调用注意事项
+
+方式一 §1.6 的 1~6 条**全部适用**，另加：
+
+7. **MIG Pod 的设备挂载完全依赖自研插件**：HAMi 的 MIG 路径不
+   patch pod volumeMounts（与整卡路径不同），插件进程停止期间新建
+   MIG Pod 无法获得设备节点（已运行的 Pod 不受影响）。
+8. **MIG 结构变更自动感知**：改切分（附录 A）后等待 1 个枚举周期
+   （10s），节点资源自动增减，无需重启插件。
+9. **ListAndWatch 自愈日志属正常**：kubelet 偶发断流时插件自动
+   re-register（日志 `ListAndWatch ... exited; re-registering`，
+   v2.1 watchdog），数秒内资源恢复，无需人工干预。
+10. **锁与驱逐安全**（实测）：Pod 被 aiast 强制驱逐/`kubectl delete
+    --force` 后，HAMi 锁与记账即时清理，后继 Pod 约 5s 正常调度，
+    无死锁。
+
+## 2.7 部署验收清单
+
+- [ ] §1.7 全部项
+- [ ] `systemctl status ppu-mig-device-plugin` active (running) 且 enabled
+- [ ] `go test ./cmd/ppu-mig-device-plugin/` 9 项通过
+- [ ] 整卡 + MIG Pod 并存 Running（混布无冲突）
 
 ---
+---
 
-## 7. 常见问题
+# 方式三：官方 ↔ 自研 插件相互转换
 
-### 7.1 节点 PPU 资源归零 / `Insufficient ppu`
+HAMi 层（§1.3 安装的 chart）**不感知**设备由哪个插件上报——转换只
+需换设备上报层，HAMi values 不动。
+
+**转换通用注意事项**：
+
+- 切换窗口（约 1~2 分钟）内**新建** Pod 会 Pending（资源暂时消失），
+  建议低峰操作；
+- **运行中**的 Pod 不受影响（kubelet 不回收已分配设备）；
+- 转换后必须验证节点资源（§3.1 ④ / §3.2 ③）再放业务。
+
+## 3.1 官方插件 → 自研插件（如 M890P 机器退役、810E 新机上线）
 
 ```bash
+# ① 卸载官方插件
+kubectl -n kube-system delete ds ack-ppu-device-plugin
+
+# ② 按 §2.4 ① ② 编译安装自研插件（接管模式）
+systemctl enable --now ppu-mig-device-plugin
+
+# ③ 确认官方插件 socket 已清理（kubelet 停止旧 endpoint 后自动释放；
+#    若有残留可手动清理）
+ls /var/lib/kubelet/device-plugins/    # 只应剩 kubelet.sock 与自研两个 sock
+
+# ④ 验证资源
+kubectl get node -o jsonpath='{.items[0].status.allocatable}'
+# 预期："alibabacloud.com/ppu":"15" + "alibabacloud.com/ppu-28u.4g48gb":"2"
+#（数字随本机 MIG 状态变化）
+```
+
+## 3.2 自研插件 → 官方插件
+
+> **810E 上转回官方插件后 MIG 资源消失**（官方枚举失败），整卡上报
+> 为全卡数且**不剔除已切 MIG 的卡**（混布冲突风险），仅排障时临时使用。
+
+```bash
+# ① 停用自研插件
+systemctl disable --now ppu-mig-device-plugin
+rm -f /var/lib/kubelet/device-plugins/alibabacloud.com-ppu*.sock
+
+# ② 部署官方插件（yaml 见 §1.4 ①）
+kubectl apply -f ack-ppu-device-plugin-ds.yaml
+
+# ③ 验证资源
+kubectl -n kube-system get ds ack-ppu-device-plugin   # READY
+kubectl get node -o jsonpath='{.items[0].status.allocatable}'
+# 预期（810E）："alibabacloud.com/ppu":"16"，无任何 ppu-<spec>
+# 预期（M890P）：整卡 + 已切 MIG 规格资源
+```
+
+## 3.3 卸载（完全清理）
+
+```bash
+# 卸载 HAMi
+helm -n kube-system uninstall hami
+# 卸载自研插件（方式二）
+systemctl disable --now ppu-mig-device-plugin
+rm -f /usr/local/bin/ppu-mig-device-plugin /etc/systemd/system/ppu-mig-device-plugin.service
+# 卸载官方插件（方式一）
+kubectl -n kube-system delete ds ack-ppu-device-plugin
+```
+
+---
+---
+
+# 附录 A：MIG 切分运维（两种方式通用，810E 实测档位）
+
+**切分/取消切分前必须释放设备占用**（驱动要求独占），标准流程：
+
+```bash
+# ① 停监控 exporter（持有 /dev/alixpu_ppu* 的 fd）
+systemctl stop gpu_exporter
+
+# ② 方式一：官方插件持有设备 fd，须先卸载
+kubectl -n kube-system delete ds ack-ppu-device-plugin
+# 方式二：自研插件不持有设备 fd（仅调 ppu-smi 子进程），可不停；
+# MIG 结构变化会在下个枚举周期自动反映
+
+# ③ 轮询等待设备 fd 释放（实测约 35s）
+while fuser /dev/alixpu_ppu0 2>/dev/null; do sleep 5; done
+
+# ④ MIG 操作（示例：卡 0 开 MIG 并切 2 个 4g48gb GPU instance）
+ppu-smi -mig 1 -i 0
+ppu-smi mig -cgi 4g48gb,4g48gb -C    # 各自带 1 个默认 28u.4g48gb CI
+
+# 常用查询
+ppu-smi -L            # 卡清单 + MIG 实例（MIG-uuid）
+ppu-smi mig -lgi      # GPU instances
+ppu-smi mig -lci      # compute instances（GI/CI 编号）
+
+# ⑤ 恢复
+systemctl start gpu_exporter
+# 方式一需重装官方插件：kubectl apply -f ack-ppu-device-plugin-ds.yaml
+# 方式二等待 1 个枚举周期（10s）自动反映，无需操作
+```
+
+**810E 实测 MIG 档位**：
+
+| GPU instance（`-cgi`） | 每卡上限 | 默认 compute instance（CI） | 资源名 |
+|---|---|---|---|
+| `4g48gb` | 2 | `28u.4g48gb` | `alibabacloud.com/ppu-28u.4g48gb` |
+| `8g96gb` | 1 | `64u.8g96gb` | `alibabacloud.com/ppu-64u.8g96gb` |
+
+MIG Pod 请求的规格 = **CI 档位名**（`ppu-<ci-spec>`）。
+
+# 附录 B：离线/受限环境准备
+
+1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与
+   `registry.aliyuncs.com` 镜像可正常访问；完全离线时在有网机器
+   `yumdownloader --resolve` 导出 rpm、`ctr image pull/export` 导出
+   镜像（pause、kube-apiserver、kube-controller-manager、
+   kube-scheduler、kube-proxy、etcd、coredns、HAMi 全套）。
+2. **官方插件镜像**（方式一）：`registry-cn-wulanchabu.ack.aliyuncs.com`
+   为 ACK 专用仓库，从任一可达 ACK 集群导出后 `ctr image import`。
+3. **自研插件编译**（方式二）：Go 编译机需能访问
+   `goproxy.cn`（或 `GOPROXY=off GOFLAGS=-mod=vendor` 配合
+   `go mod vendor` 预下载）。
+
+# 附录 C：常见问题与排障
+
+### C.1 节点 PPU 资源归零 / Pod 报 `Insufficient ppu`
+
+```bash
+# 方式二：查插件自愈日志
 journalctl -u ppu-mig-device-plugin --since -10m | grep -E "re-regist|exited|channel full"
 ```
 
-- **历史缺陷**（v2.0，已修复）：kubelet 偶发断开 ListAndWatch 流，
-  旧版无自愈导致资源僵尸归零。**v2.1 起 watchdog 自动 re-register
-  自愈**，日志出现 `ListAndWatch ... exited; re-registering` 后数秒
-  资源即恢复，属正常自愈过程。
-- 若持续归零：确认 `systemctl status ppu-mig-device-plugin` active、
-  `ppu-smi -L` 正常、kubelet 正常；重启插件
-  （`systemctl restart ppu-mig-device-plugin`）强制刷新。
+- 日志出现 `ListAndWatch ... exited; re-registering` 后数秒资源
+  恢复 = **正常自愈**（v2.1 watchdog），无需处理。
+- 持续归零：确认 `systemctl status ppu-mig-device-plugin` active、
+  `ppu-smi -L` 正常、kubelet 正常；仍异常则
+  `systemctl restart ppu-mig-device-plugin` 强制刷新。
+- 方式一：确认官方 DS Pod 正常（`kubectl -n kube-system get pods -o wide | grep ppu`）。
 
-### 7.2 MIG Pod Pending
+### C.2 MIG Pod Pending
 
 ```bash
 kubectl describe pod <pod> | tail -5
 ```
 
-- `insufficient alibabacloud.com/ppu-<spec>`：规格未切或规格不在
-  HAMi `customresources`。前者执行 §5 切分；后者改 values 后
-  `helm upgrade` 并确认 scheduler 重建。
-- `resource alibabacloud.com/ppu-<spec> not found`：上报插件未运行
-  或该规格无实例（`kubectl get node -o jsonpath='{.items[0].status.allocatable}'`）。
+- `insufficient alibabacloud.com/ppu-<spec>`：规格未切分（附录 A）
+  或规格不在 HAMi `customresources`（改 values 后 `helm upgrade`）。
+- `resource ... not found`：上报插件未运行或无该规格实例——查节点
+  Allocatable。
 
-### 7.3 Pod 卡 Pending 数十秒
+### C.3 Pod 卡 Pending 数十秒
 
-大概率在等**节点锁**（同节点上一个 bind 刚发生）。锁过期时间 =
-`scheduler.nodeLockExpire`。吞吐敏感时调小；无需操作会自动获得锁。
+大概率在等**节点锁**（同节点刚发生过一次 PPU bind）。等待即可；
+吞吐敏感调小 `scheduler.nodeLockExpire`。
 
-### 7.4 整卡 Pod 分到了 MIG 卡 / 混布异常
+### C.4 整卡 Pod 分到 MIG 卡 / 混布异常
 
-确认插件以**接管模式**运行（`--report-whole-cards`）且官方
-`ack-ppu-device-plugin` DS 已删除。补位模式（无该参数）只报 MIG，
-整卡由官方插件报，810E 上官方插件的整卡清单**不剔除 MIG 卡**，
-存在混布冲突——810E 不要用补位模式。
+方式一（官方插件）的已知限制：整卡清单不剔除 MIG 卡。切 MIG 前先
+删除官方插件 DS，或改用方式二（接管模式自动剔除）。方式二下仍异常
+则确认插件以 `--report-whole-cards` 运行且官方 DS 已删。
 
-### 7.5 MIG 操作报设备占用
+### C.5 MIG 操作报设备占用
 
-`fuser /dev/alixpu_ppu<N>` 查持有者；依次停 `gpu_exporter`、
-官方插件 DS（§5 步骤①②），等待 fd 释放后重试。
+`fuser /dev/alixpu_ppu<N>` 查持有者；按附录 A ①②③ 释放后重试。
 
----
+### C.6 官方插件日志 `error getting mig device name handle: Not Found`
 
-## 8. 升级与卸载
-
-**升级 HAMi**：
-
-```bash
-helm -n kube-system upgrade hami hami/hami -f ppu-values.yaml
-# extender managedResources 变更需 scheduler 重建（自动滚动）
-```
-
-**升级自研插件**：
-
-```bash
-go build -o /usr/local/bin/ppu-mig-device-plugin.new ./cmd/ppu-mig-device-plugin && \
-go test ./cmd/ppu-mig-device-plugin/ && \
-mv /usr/local/bin/ppu-mig-device-plugin.new /usr/local/bin/ppu-mig-device-plugin && \
-systemctl restart ppu-mig-device-plugin
-# 预期资源短暂波动后恢复（插件重启 15s 内重新注册）
-```
-
-**卸载**：
-
-```bash
-helm -n kube-system uninstall hami
-systemctl disable --now ppu-mig-device-plugin   # 路径 A
-# kubectl -n kube-system delete ds ack-ppu-device-plugin   # 路径 B
-```
+810E 机型命中官方插件 MIG 枚举缺陷（MIG device 层 HGML API 缺失）。
+此机型请用**方式二**；MIG 不可用期间整卡调度不受影响。
