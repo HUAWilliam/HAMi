@@ -49,6 +49,19 @@
 > ④ 调优实测：节点锁无外部释放方（awsneuron 模式），同节点 PPU Pod 串行
 > 粒度 = `HAMI_NODELOCK_EXPIRE`（chart `scheduler.nodeLockExpire`，默认
 > 5m）。实测 30s 配置下背靠背调度间隔 33s；生产建议按吞吐显式调小。
+>
+> v3.4 自研补位（2026-12-10，810E MIG 端到端打通）：
+> ① 新增 `cmd/ppu-mig-device-plugin`（自研 MIG 上报插件，§7.4a）——
+> ppu-smi 子进程枚举 GI/CI → 按规格上报 Extended Resource → Allocate
+> 返回挂载 + `PPU_MIG_VISIBLE_DEVICES`，绕过上游插件 810E 枚举缺陷；
+> ② 两条路径实测通过：default-scheduler 直调（10s Running）与 HAMi
+> 完整链路（`hami.io/ppu-devices-allocated` 注解 + bind，容器注入
+> `PPU_MIG_VISIBLE_DEVICES=0:0:0` + `/dev/alixpu_ppu0`）；
+> ③ 关键发现：**HAMi 的 MIG 路径不 patch pod volumeMounts**（与整卡
+> 不同），容器设备挂载完全依赖 device plugin 的 Allocate 响应——
+> 自研插件正确补位；
+> ④ 遗留风险三条见 §7.4a（整卡/MIG 混布、env 约定未经 libcuda 验证、
+> HAMi 分配粒度为实例数）。
 
 ---
 
@@ -644,9 +657,62 @@ ack-ppu-device-plugin **v1.4.0**（`--enable-topology`）；HAMi 本 commit
 知会：锁期间该节点对全部后端串行（与设备类型无关）。
 
 **未覆盖项**（依赖 ACK 灵骏环境 / M890P / 多节点）：§7.2 第 1 项
-（ACK 组件安装形态）、第 4 项（`xpu_type` nodeSelector 接入）、第 5 项
-MIG Pod 全链路、第 8 项（多卡互联 channel 注入）、第 9/10/11 项
-（webhook 停机窗口、未识别规格降级演练、managedResources 完备性演练）。
+（ACK 组件安装形态）、第 4 项（`xpu_type` nodeSelector 接入）、第 8 项
+（多卡互联 channel 注入）、第 9/10/11 项（webhook 停机窗口、未识别规格
+降级演练、managedResources 完备性演练）。第 5 项 MIG Pod 全链路已由
+§7.4a 自研插件在 810E 打通（M890P 原生 ack-ppu-device-plugin 路径
+仍待验）。
+
+### 7.4a 自研 MIG 上报插件（v3.4，810E 端到端打通）
+
+**动机**：§7.4 上游限制——ack-ppu-device-plugin v1.4.0 在 810E 枚举
+MIG 失败（HGML 的 MIG device 层 API 缺失），但驱动层（ppu-smi 走
+GI/CI 层 API）完整可用。逆向分析插件二进制确认失败 API 为
+`deviceGetMigDeviceHandleByIndex`（M890P 有 MIG device 层，810E 无）。
+
+**组件**：`cmd/ppu-mig-device-plugin`（约 400 行 Go，复用主 module 的
+`k8s.io/kubelet` 依赖）：
+
+- **枚举**：周期（默认 30s）子进程 `ppu-smi mig -lci` 解析全卡
+  compute instances（表格按 2+ 空格切列，实测 fixture 单测覆盖）；
+  失败保留上次清单（防抖动）；
+- **上报**：每规格一个 gRPC server/socket，资源名
+  `alibabacloud.com/ppu-<spec>`，如 2×`28u.4g48gb` →
+  `alibabacloud.com/ppu-28u.4g48gb: 2`；新规格动态起 server 注册；
+- **Allocate**：返回整卡设备节点挂载（`/dev/alixpu_ppu<N>` +
+  `/dev/alixpu` + `/dev/alixpu_ctl`）+ env
+  `PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>`；
+- **部署**：810E 现机以 systemd 守护（`ppu-mig-device-plugin.service`，
+  enabled）；与 ack-ppu-device-plugin 并存（分管 MIG 与整卡资源）。
+
+**实测**（810E，卡 0 MIG enabled，2×`28u.4g48gb`）：
+
+| 路径 | 结果 | 关键证据 |
+|---|---|---|
+| 资源上报 | 通过 | 节点 Allocatable `alibabacloud.com/ppu-28u.4g48gb: 2`，与 `ppu: 16` 并存 |
+| default-scheduler 直调 | 通过 | MIG Pod 10s Running；容器 env `PPU_MIG_VISIBLE_DEVICES=0:0:0` + 3 设备节点 |
+| HAMi 完整链路 | 通过 | `hami.io/ppu-devices-allocated="<node>-ppu-28u.4g48gb-1,ppu-28u.4g48gb,0,0"`；hami-scheduler `Successfully bound`；容器注入同上 |
+
+**关键发现**：HAMi 的 MIG 路径**不 patch pod 的 volumeMounts**（与
+整卡路径不同——整卡由 HAMi patch hostPath 挂载），MIG Pod 的容器
+设备挂载**完全依赖 device plugin 的 Allocate 响应**。自研插件的
+mounts/env 即 MIG 容器注入的唯一来源，责任边界清晰。
+
+**遗留风险**（评审关注）：
+
+1. **整卡/MIG 混布冲突**：ack 插件 v1.4.0 在 810E 仍报整卡
+   `ppu: 16`（含已切 MIG 的卡 0）——HAMi 整卡调度可能把整卡 Pod 分到
+   卡 0 与 MIG Pod 冲突。缓解：MIG 启用期间不提交整卡任务；根治待
+   上游插件修复（MIG 模式卡应从整卡清单剔除）；
+2. **env 约定未验证**：本机无 CUDA 兼容层（无 libcuda/blaze），容器内
+   进程绑定具体 MIG 实例的驱动机制未验证——
+   `PPU_MIG_VISIBLE_DEVICES` 是对 NVIDIA MIG 惯例（MIG-uuid env）的
+   类比约定，驱动是否识别待带计算运行时的环境补验；
+3. **分配粒度**：HAMi 分配的粒度是"规格实例数"（注解
+   `-ppu-28u.4g48gb-1`），具体 device ID 由 kubelet 从插件清单选——
+   两者选择独立（多实例时容器 env 反映 kubelet 的选择而非 HAMi 的
+   注解）。单实例规格无影响；多实例场景需上层按 env 二次对齐或
+   插件侧实现 PreferredAllocation 联动。
 
 ---
 
@@ -655,7 +721,7 @@ MIG Pod 全链路、第 8 项（多卡互联 channel 注入）、第 9/10/11 项
 | 阶段 | 内容 | 交付 | 状态 |
 |---|---|---|---|
 | P1 | 整卡调度（单规格）+ 注册接线 + 单测 | 可在灵骏池调度整卡 Pod | **完成**（810E 真机验收通过，§7.4） |
-| P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；MIG Pod 端到端待 M890P 环境或插件升级补验（§7.4 上游限制） |
+| P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；**MIG 端到端经自研 `cmd/ppu-mig-device-plugin` 在 810E 打通**（§7.4a）；M890P 原生插件路径待验 |
 | P3（后续，不在本评审范围） | ① per-规格 ResourceQuota（扩展 `ResourceNames` 为列表）；② 超节点拓扑承接：将阿里超节点层级标签映射到 `--topology-tier-labels`/superpod 体系，验证成组调度在 HAMi 侧的等价性（§6.6）；③ HAMi 动态管理 MIG 实例（经 `ppu-smi`，接口随 SDK 版本变化，需版本探测与兼容层）；④ `gpu-scheduler-policy` 细化 | 另立设计 |
 
 ---
