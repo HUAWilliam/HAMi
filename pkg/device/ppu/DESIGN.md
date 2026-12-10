@@ -1,6 +1,6 @@
 # HAMi 阿里 PPU 设备后端设计文档（评审稿）
 
-> 状态：实施中（v3.2，实施修订版）
+> 状态：已实施 + 810E 真机验收（v3.3，真机验收版）
 > 范围：`pkg/device/ppu`（新增）+ 注册接线（注册式追加，无核心调度逻辑变更）
 > 参考：HAMi v2 源码（本仓库）；阿里云官方文档（见 §2）；RUNE 生态文档
 > `docs.poxiaoshi.cn/ecosystem/aliyun/device-plugin/{install,scheduling,mig}`（见 §2）
@@ -36,6 +36,19 @@
 > device-configmap.yaml 渲染 ppu 块 / `_helpers.tpl` managedResources 注册
 > `ignoredByScheduler: false`）。待办：Go 工具链到位后跑 §7.3 回归与
 > chart 渲染验证；真机验收依赖用户提供 PPU 810E 环境（§7.2）。
+>
+> v3.3 真机验收（2026-12-10，PPU-ZW810E × 16 实机）：
+> ① 修复 `device.go:168` 编译错误——`klog.WarningS` 首参按签名须为 error，
+> 原码误传 string，改用 `klog.Warningf`；
+> ② 整卡调度全链路实测通过（单卡/多卡/超卖拒绝/节点摘除自愈），实测记录
+> 见 §7.4；
+> ③ 上游限制实测确认：`ack-ppu-device-plugin` v1.4.0 为 M890P 发布，在
+> 810E 上 MIG 设备枚举失败（`error getting mig device name handle: Not
+> Found`），无法上报 MIG Extended Resource——810E 的 MIG 端到端调度被上游
+> 组件阻塞，HAMi 侧识别/降级行为已单独验证正确（§7.4）；
+> ④ 调优实测：节点锁无外部释放方（awsneuron 模式），同节点 PPU Pod 串行
+> 粒度 = `HAMI_NODELOCK_EXPIRE`（chart `scheduler.nodeLockExpire`，默认
+> 5m）。实测 30s 配置下背靠背调度间隔 33s；生产建议按吞吐显式调小。
 
 ---
 
@@ -106,6 +119,10 @@
   "落在哪个档位由设备插件按卡的实际切分能力上报决定，以节点上的 Allocatable 为准"。
   MIG 语义是**隔离而非超卖**：切分实例的算力与显存之和不超过整卡总量，实例间互不
   牵连，但**没有卡间互联**（多卡并行/张量并行不可用，见 §6.2）。
+  （v3.3 实测注：上表为 M890P 档位。**810E** 实测 GPU instance 档位为
+  `4g48gb`（2 实例/卡）与 `8g96gb`（1 实例/卡），compute instance 档位
+  `28u.4g48gb`——均不在官方 14 种清单内；且 v1.4.0 插件在 810E 上枚举
+  MIG 设备失败，无法上报，见 §7.4 上游限制。）
   MIG 概念分两层：GPU instance（对应 `ppu-*` 资源，本文档处理对象）与
   Compute instance（GPU instance 内再细分，独占 CU、复用其他资源；官方文档标注
   "多数情况下只与第一层打交道"，其资源名格式未知，见 §6.7）。
@@ -534,6 +551,10 @@ resource 的"已分配 requests 之和 ≤ Allocatable"记账是准确的），�
 
 ### 7.2 真机验收清单（ACK 灵骏节点池）
 
+（v3.3：下列 11 项中，第 2/3/5(识别段)/6/7 项已在 PPU-ZW810E 实机验证通过，
+第 1/4/8/9/10/11 项与 MIG Pod 全链路（第 5 项）依赖 ACK 灵骏环境或 M890P，
+实测记录与结论见 §7.4。）
+
 1. 安装 `ack-ppu-device-plugin`（勾选 Enable PPU Topology）+ HAMi（ppu 配置启用）；
    按 RUNE install 文档顺序先验证 `Allocatable` 出现 `alibabacloud.com/ppu` 与
    `ppu-*u.*g*gb` 系列
@@ -565,14 +586,68 @@ chart 渲染：`charts/hami/tests/breaking_change_fields_test.yaml` 已补
 `ppu` 配置块渲染用例（vastai/biren 用例模式 + PPU 特有的
 `ignoredByScheduler: false` 相邻断言）。
 
+### 7.4 真机验收记录（v3.3，PPU-ZW810E，2026-12-10）
+
+**环境**：单节点 kubeadm（v1.28.15）+ containerd 1.6.32；Alibaba Cloud
+Linux 3（内核 5.10.134）；256 核 / 1.5TiB；**PPU-ZW810E × 16**
+（98304MiB/卡；驱动 2.1.1-rbd225061717；ppu-smi v1.22 / HGGC 13.0）；
+ack-ppu-device-plugin **v1.4.0**（`--enable-topology`）；HAMi 本 commit
+构建（hami-scheduler 镜像 `hami-scheduler:ppu-test`，源码含本修复）。
+节点无灵骏标签（`aliyun.accelerator/ppu_mem` 缺失 → `Devmem=0` 仅记账，
+不影响调度，符合 §4.4/§6.5）。
+
+**实测结果**（编号对应 §7.2 清单）：
+
+| # | 场景 | 结果 | 关键证据 |
+|---|---|---|---|
+| 2' | 节点注册 | 通过 | `Registered ppu device` × 16，虚拟 UUID `<node>-ppu-0..15`，无握手告警 |
+| 3' | 整卡单卡 `ppu:1` | 通过 | Running；注解 `hami.io/ppu-devices-allocated="<node>-ppu-15,ppu,0,0:;"`；容器挂载实际设备（虚拟 UUID 仅记账，实例归 kubelet，§4.1 实证） |
+| 3'' | 整卡多卡 `ppu:2` | 通过 | 注解含 2 实例（`-ppu-14`、`-ppu-13`）；容器挂载 2 设备 + 控制设备 |
+| 5' | MIG 规格识别（`ppu-28u.4g48gb`，810E 实测切分规格，节点无该资源） | 通过 | 日志 `Detected ppu device request spec="ppu-28u.4g48gb"`（device.go 识别路径实测）；Pending + 原因码 `1 Insufficient alibabacloud.com/ppu-28u.4g48gb`，无误调度不崩溃（§6.7 降级正确） |
+| 6' | 超卖 `ppu:16`（已占 3） | 通过 | Pending + 原因码 `1 Insufficient alibabacloud.com/ppu` |
+| 7' | 节点摘除自愈（删除/重启 device plugin，Allocatable 16→0→16） | 通过 | 节点移出调度器注册表（`node unregistered`）→ 下一个 15s register 周期 re-register → 期间 Pending 的 Pod 自动恢复调度成功（§6.4 指纹变化触发 re-register 实证） |
+
+**发现的缺陷（本 commit 修复）**：`device.go:168` `klog.WarningS` 首参
+按签名须为 error，原码误传 string → **编译失败**。改为 `klog.Warningf`。
+该代码路径为 §6.7 的"`migResourcePrefix` 前缀命中但规格格式未识别"告警
+分支。
+
+**上游限制（非本后端缺陷，810E 补验条件）**：
+
+- 驱动层 MIG 能力正常：`ppu-smi -mig 1 -i 0` 可启用 MIG 模式，
+  `mig -cgi 5,5 -C` 成功创建 2×`MIG 4g48gb` GPU instance（各含 1 个
+  `MIG 28u.4g48gb` compute instance），删除/关闭正常；
+- 插件层枚举失败：v1.4.0（为 **M890P** 发布，2026-08）在 810E 上报
+  `error getting mig device name handle: Not Found`，MIG Extended
+  Resource 不上报（节点 Allocatable 仅 `alibabacloud.com/ppu: 16`）；
+  registry 无更新版本 tag 可试；
+- 故 810E 上 **MIG Pod 端到端调度不可验证**（HAMi 侧识别与降级行为已由
+  5' 单独验证正确）；全链路需 M890P 环境或插件升级后补验；
+- **810E 的 MIG 档位与 §2.1 官方清单（M890P）不同**：实测 compute
+  instance 规格 `28u.4g48gb` 不在预置 14 种清单中。若后续插件版本支持
+  810E MIG 上报，需按 §6.8 决策 2 同步扩充 `devices.ppu.customresources`
+  ——该预警场景首次实测成真。
+
+**调优实测（运维建议）**：节点锁无外部释放方（awsneuron 同模式），
+同节点 PPU Pod 串行间隔 = `HAMI_NODELOCK_EXPIRE`（chart
+`scheduler.nodeLockExpire`，默认 5m，bind 后持锁至超时）。实测：默认
+5m 时第二个 Pod 等待 5 分钟才获锁；调 30s 后背靠背两 Pod 调度间隔 33s，
+单 Pod 秒级调度不受影响。生产环境应按吞吐需求显式调小（如 30s），并
+知会：锁期间该节点对全部后端串行（与设备类型无关）。
+
+**未覆盖项**（依赖 ACK 灵骏环境 / M890P / 多节点）：§7.2 第 1 项
+（ACK 组件安装形态）、第 4 项（`xpu_type` nodeSelector 接入）、第 5 项
+MIG Pod 全链路、第 8 项（多卡互联 channel 注入）、第 9/10/11 项
+（webhook 停机窗口、未识别规格降级演练、managedResources 完备性演练）。
+
 ---
 
 ## 8. 分阶段实施
 
 | 阶段 | 内容 | 交付 | 状态 |
 |---|---|---|---|
-| P1 | 整卡调度（单规格）+ 注册接线 + 单测 | 可在灵骏池调度整卡 Pod | 编码完成，待构建验证 |
-| P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成，待构建验证与真机验收 |
+| P1 | 整卡调度（单规格）+ 注册接线 + 单测 | 可在灵骏池调度整卡 Pod | **完成**（810E 真机验收通过，§7.4） |
+| P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；MIG Pod 端到端待 M890P 环境或插件升级补验（§7.4 上游限制） |
 | P3（后续，不在本评审范围） | ① per-规格 ResourceQuota（扩展 `ResourceNames` 为列表）；② 超节点拓扑承接：将阿里超节点层级标签映射到 `--topology-tier-labels`/superpod 体系，验证成组调度在 HAMi 侧的等价性（§6.6）；③ HAMi 动态管理 MIG 实例（经 `ppu-smi`，接口随 SDK 版本变化，需版本探测与兼容层）；④ `gpu-scheduler-policy` 细化 | 另立设计 |
 
 ---

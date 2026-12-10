@@ -165,8 +165,7 @@ func (dev *PPUDevices) resourceRequest(list corev1.ResourceList, ctr *corev1.Con
 		spec, _, ok := dev.matchResource(resName)
 		if !ok {
 			if strings.HasPrefix(resName, dev.migResourcePrefix) {
-				klog.WarningS("ignoring ppu resource with unrecognized spec format; it stays with the native scheduler",
-					"container", ctr.Name, "resource", resName)
+				klog.Warningf("ignoring ppu resource with unrecognized spec format; it stays with the native scheduler; container=%s resource=%s", ctr.Name, resName)
 			}
 			continue
 		}
