@@ -93,9 +93,15 @@ type PPUDevices struct {
 }
 
 // InitPPUDevice validates the configuration and registers the pod annotation
-// keys. A backend with no valid configuration must fail to start rather than
-// silently drop every PPU pod onto the default binder.
+// keys. A cluster that carries no ppu block at all gets (nil, nil) so
+// InitDevicesWithConfig skips this backend and keeps scheduler startup
+// working for deployments that never opted in. A partially configured block
+// still fails to start rather than silently drop every PPU pod onto the
+// default binder.
 func InitPPUDevice(config PPUConfig) (device.Devices, error) {
+	if config == (PPUConfig{}) {
+		return nil, nil
+	}
 	if config.ResourceCountName == "" {
 		return nil, errors.New("ppu: resourceCountName must not be empty")
 	}

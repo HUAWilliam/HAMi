@@ -177,6 +177,13 @@ func InitDevicesWithConfig(config *Config) error {
 			initErrors = append(initErrors, fmt.Errorf("%s: %v", commonWord, err))
 			return
 		}
+		// A backend that is not configured returns no device; it stays
+		// unregistered instead of failing startup for clusters that never
+		// opted in. PPU is the first backend using this contract.
+		if dev == nil {
+			klog.Infof("%s device not configured, skipping", commonWord)
+			return
+		}
 		device.DevicesMap[dev.CommonWord()] = dev
 		device.DevicesToHandle = append(device.DevicesToHandle, dev.CommonWord())
 		klog.Infof("%s device initialized successfully", dev.CommonWord())

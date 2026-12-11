@@ -901,6 +901,7 @@ node 注解 alibabacloud.com/ppu-mig-layout ──────┘
 | P1 | 整卡调度（单规格）+ 注册接线 + 单测 | 可在灵骏池调度整卡 Pod | **完成**（810E 真机验收通过，§7.4） |
 | P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；**MIG 端到端经自研 `cmd/ppu-mig-device-plugin` 在 810E 打通**（§7.4a）；M890P 原生插件路径待验 |
 | P2.5 | 调度增强（v3.7）：annotator 布局+拓扑注解、PPU 后端 CustomInfo 解析、Fit 卡亲和分派（topology-aware/spread/binpack）、ScoreNode 碎片感知、Fit dispatch 诊断日志 | 卡亲和调度上线 | **完成**（§7.5 E2E 实测：spread 跨卡/超卖防护/释放恢复全过，2026-12-11） |
+| P2.6 | 启动防回归：`InitPPUDevice` 对**完全未配置**的 ppu 块返回 `(nil, nil)`，`InitDevicesWithConfig` 跳过注册；**半配置**（如缺 `migResourcePrefix`）仍 fail-fast。附 scheduler 包 init/sidecar 核算专项测试（`ppu_init_accounting_test.go`，5 用例）与 config 包 PPU opt-in 测试（`ppu_opt_in_test.go`，3 用例） | 无 ppu 块的既有部署升级后 scheduler 仍可启动（否则 `InitDevices` Fatal，P0） | **完成**（scheduler 包全量**首次**通过 51s；23 包全绿，2026-12-11） |
 | P3（后续，不在本评审范围） | ① per-规格 ResourceQuota（扩展 `ResourceNames` 为列表）；② 超节点拓扑承接：将阿里超节点层级标签映射到 `--topology-tier-labels`/superpod 体系，验证成组调度在 HAMi 侧的等价性（§6.6）；③ HAMi 动态管理 MIG 实例（经 `ppu-smi`，接口随 SDK 版本变化，需版本探测与兼容层）；④ `gpu-scheduler-policy` 细化 | 另立设计 |
 
 ---
@@ -915,9 +916,12 @@ node 注解 alibabacloud.com/ppu-mig-layout ──────┘
    （`hami.io/ppu-devices-to-allocate` / `-allocated`），与 CommonWord 解耦
    （§4.2，awsneuron 先例），不存在 `hami.io/PPU-devices-*` 大小写敏感问题。
 4. **默认启用（已定案）**：ppu 配置块默认渲染（后端默认启用，同 awsneuron；
-   `InitDevicesWithConfig` 对空配置天然跳过）；`devices.ppu.enabled` 开关沿用
-   vastai/biren/tecorigin 语义——只控制 `customresources` 是否注册进
-   kube-scheduler extender 的 managedResources（§6.8），不作为后端启停开关。
+    `InitDevicesWithConfig` 对空配置天然跳过）；`devices.ppu.enabled` 开关沿用
+    vastai/biren/tecorigin 语义——只控制 `customresources` 是否注册进
+    kube-scheduler extender 的 managedResources（§6.8），不作为后端启停开关。
+    （2026-12-11 实现对齐：`InitPPUDevice` 对完全未配置的 ppu 块返回
+    `(nil, nil)`，`config.go` 的 `initializeDevice` 跳过注册；缺字段的
+    半配置仍 fail-fast，见 §8 P2.6。）
 5. **虚拟 UUID 是否暴露给用户注解**（`use-ppu-uuid`）：UUID 是 HAMi 构造的记账
    ID，非真实设备序列号，用户拿不到有效值。是否保留该过滤能力或文档标注"仅运维
    用于节点级指定"。

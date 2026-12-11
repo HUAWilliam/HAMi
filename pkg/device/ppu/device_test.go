@@ -77,6 +77,12 @@ func newTestDevices(t *testing.T) *PPUDevices {
 }
 
 func Test_InitPPUDevice(t *testing.T) {
+	t.Run("unconfigured ppu block returns no device", func(t *testing.T) {
+		dev, err := InitPPUDevice(PPUConfig{})
+		assert.NilError(t, err)
+		assert.Assert(t, dev == nil, "an unset ppu block must skip registration")
+	})
+
 	t.Run("empty resourceCountName is rejected", func(t *testing.T) {
 		_, err := InitPPUDevice(PPUConfig{MIGResourcePrefix: testMIGPrefix})
 		assert.ErrorContains(t, err, "resourceCountName")
