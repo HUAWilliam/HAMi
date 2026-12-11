@@ -935,8 +935,11 @@ md5 `fafee910`，2026-12-11）：
 **动态 MIG 路线决策**（对照官方文档后的分层结论）：**不复刻**
 NVIDIA 动态 MIG 全量语义——`ppu-smi` 是运维级/整卡级操作、接口随
 SDK 版本漂移、静态实例物理预切天然防 placement 重叠。走三层：
-**A（本阶段）**运维协议强化（ppu-mig-ctl + annotator 事件化）；
-**B（后续）**静态布局规划器（按负载画像离线计算最优切分，经 A 落地）；
+**A（已落地）**运维协议强化（ppu-mig-ctl 演练全闭环 + annotator
+事件化，810E 实机验证 2026-12-11）；
+**B（已落地）**静态布局规划器 `ppu-mig-planner.py`（需求向量→
+枚举最优切分→ppu-mig-ctl 命令序列；目标序：最小缺口→最小浪费→
+保留整卡→聚集切分；810E 实机 4 场景验证含现状幂等，2026-12-11）；
 **C（远期）**HAMi 运行时增删实例，等阿里 SDK 支持实例级操作。
 
 ---
@@ -950,6 +953,7 @@ SDK 版本漂移、静态实例物理预切天然防 placement 重叠。走三�
 | P2.5 | 调度增强（v3.7）：annotator 布局+拓扑注解、PPU 后端 CustomInfo 解析、Fit 卡亲和分派（topology-aware/spread/binpack）、ScoreNode 碎片感知、Fit dispatch 诊断日志 | 卡亲和调度上线 | **完成**（§7.5 E2E 实测：spread 跨卡/超卖防护/释放恢复全过，2026-12-11） |
 | P2.6 | 启动防回归：`InitPPUDevice` 对**完全未配置**的 ppu 块返回 `(nil, nil)`，`InitDevicesWithConfig` 跳过注册；**半配置**（如缺 `migResourcePrefix`）仍 fail-fast。附 scheduler 包 init/sidecar 核算专项测试（`ppu_init_accounting_test.go`，5 用例）与 config 包 PPU opt-in 测试（`ppu_opt_in_test.go`，3 用例） | 无 ppu 块的既有部署升级后 scheduler 仍可启动（否则 `InitDevices` Fatal，P0） | **完成**（scheduler 包全量**首次**通过 51s；23 包全绿，2026-12-11） |
 | P2.7 | 可解释性与告警补强（v3.8，§7.6）：`Fit picked` 决策日志（pickTopology 返回组合分数，-1=注解缺失降级）、`PPUMigLayoutMissing` 拓扑缺失 Node Event（10min 去重）、annotator 事件化（Updated/CollectFailed/PatchFailed）、`ppu-mig-ctl` 运维脚本 | 决策可解释（dispatch→picked 两行还原决策链）；静默退化变显式告警；MIG 切分运维三步化 | **完成**（24 包全绿；810E 实测 topology score=300/告警事件 13s 出现，2026-12-11） |
+| P2.8 | B 层静态布局规划器（v3.9，本节）：`scripts/ppu-mig-planner.py`——需求向量（HAMi 记账口径）→ 枚举 16 卡切分组合 → 最优布局 + `ppu-mig-ctl` 命令序列；目标序：最小缺口→最小浪费→保留整卡→聚集切分；`--self-test` 断言 + `--demand-file`/`--demo` 模式；文档 DEPLOY.md §A.1 | "每张卡切什么"从运维经验变为可复核计算；缺口显式提示（40×28u 上限 32 缺 8）；与 A 层 ppu-mig-ctl 无缝衔接 | **完成**（810E 实机 4 场景验证：现状幂等 14+2/扩容 12+4/纯整卡全恢复 W=16/demand-file，2026-12-11） |
 | P3（后续，不在本评审范围） | ① per-规格 ResourceQuota（扩展 `ResourceNames` 为列表）；② 超节点拓扑承接：将阿里超节点层级标签映射到 `--topology-tier-labels`/superpod 体系，验证成组调度在 HAMi 侧的等价性（§6.6）；③ HAMi 动态管理 MIG 实例（经 `ppu-smi`，接口随 SDK 版本变化，需版本探测与兼容层）；④ `gpu-scheduler-policy` 细化 | 另立设计 |
 
 ---

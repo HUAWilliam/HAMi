@@ -634,6 +634,32 @@ systemctl start gpu_exporter
 
 MIG Pod 请求的规格 = **CI 档位名**（`ppu-<ci-spec>`）。
 
+## A.1 布局规划：`ppu-mig-planner.py`（B 层，切多少张卡数据驱动）
+
+> `scripts/ppu-mig-planner.py`：给定负载画像（需求向量），枚举全卡
+> 切分组合，输出最优布局与 `ppu-mig-ctl` 执行序列。把"每张卡切
+> 什么"从运维经验变成可复核的计算。
+
+```bash
+# 需求向量（HAMi 记账口径，一 Pod 请求单规格）
+python3 ppu-mig-planner.py --demand "ppu=10,ppu-28u.4g48gb=6"   # 10 整卡 Pod + 6 个 28u 实例并发
+python3 ppu-mig-planner.py --demand-file demand.txt              # 文件读（# 注释行忽略）
+python3 ppu-mig-planner.py --demo                                # 内置场景演示
+python3 ppu-mig-planner.py --self-test                           # 内置断言自检
+```
+
+规划目标（按序，均有 `--self-test` 断言覆盖）：
+
+1. **最小化缺口**：需求不可满足时缺口最少（如 40×28u 上限 32 →
+   明确提示缺 8，而非静默半切）；
+2. **最小化浪费**：满足需求时空闲实例最少；
+3. **保留整卡**（保留大节点语义）：空闲产能优先保持整卡形态——
+   纯整卡需求时输出全恢复整卡；
+4. **聚集切分**：MIG 卡数最少（12×28u → 6 卡满切，不是 12 卡半切）。
+
+**局限**：静态规划只保证容量供给与聚集形态；哪个 Pod 落哪张卡由
+HAMi Fit 在调度时决定（`Fit picked` 日志，§C.7）。
+
 # 附录 B：离线/受限环境准备
 
 1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与
