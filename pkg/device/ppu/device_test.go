@@ -56,8 +56,8 @@ const (
 
 // migResourceName builds the full resource name of a MIG spec:
 // ppu-1u.2g24gb -> alibabacloud.com/ppu-1u.2g24gb.
-func migResourceName(spec string) string {
-	return testMIGPrefix + strings.TrimPrefix(spec, "ppu-")
+func migResourceName(spec string) corev1.ResourceName {
+	return corev1.ResourceName(testMIGPrefix + strings.TrimPrefix(spec, "ppu-"))
 }
 
 func testConfig() PPUConfig {
@@ -153,7 +153,7 @@ func Test_MutateAdmission(t *testing.T) {
 			ctr: container(corev1.ResourceList{
 				testMIGPrefix + "1u.2g24gb": resource.MustParse("1"),
 			}),
-			pod: pod(container(corev1.ResourceList{
+			pod: pod(*container(corev1.ResourceList{
 				testMIGPrefix + "1u.2g24gb": resource.MustParse("1"),
 			})),
 			want: true,
@@ -332,7 +332,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 		} {
 			result, err := dev.GenerateResourceRequests(&corev1.Container{
 				Resources: corev1.ResourceRequirements{
-					Limits: corev1.ResourceList{name: resource.MustParse("1")},
+					Limits: corev1.ResourceList{corev1.ResourceName(name): resource.MustParse("1")},
 				},
 			})
 			assert.NilError(t, err, "resource %s", name)
@@ -588,7 +588,9 @@ func Test_Fit(t *testing.T) {
 		fit, result, reason := dev.Fit(devices, request, nil, &device.NodeInfo{}, &device.PodDevices{})
 		assert.Equal(t, fit, true)
 		assert.Equal(t, reason, "")
-		assert.Equal(t, result[PPUDevice][0].UUID, "node1-ppu-1u.2g24gb-0")
+		// Fit keys the result map by the request type, which here is the
+		// spec itself rather than the backend common word.
+		assert.Equal(t, result["ppu-1u.2g24gb"][0].UUID, "node1-ppu-1u.2g24gb-0")
 	})
 
 	t.Run("type mismatch", func(t *testing.T) {
@@ -660,7 +662,9 @@ func Test_Fit(t *testing.T) {
 		request := device.ContainerDeviceRequest{Nums: 2, Type: PPUDevice}
 		fit, result, reason := dev.Fit(devices, request, pod, &device.NodeInfo{}, &device.PodDevices{})
 		assert.Equal(t, fit, false)
-		assert.Equal(t, len(result[PPUDevice]), 1)
+		// Insufficient candidates abort before any allocation, so no device
+		// is carried out of Fit.
+		assert.Equal(t, len(result[PPUDevice]), 0)
 		assert.Equal(t, reason, "1/1 AllocatedCardsInsufficientRequest")
 	})
 
@@ -702,7 +706,12 @@ func Test_PatchAnnotations(t *testing.T) {
 		checklist := map[string]string{PPUCommonWord: PPUInRequestDevices}
 		decoded, err := device.DecodePodDevices(checklist, result)
 		assert.NilError(t, err)
-		assert.DeepEqual(t, decoded[PPUDevice], pd[PPUDevice])
+		// The shared encoder appends a trailing ";" per container while the
+		// decoder keeps empty segments for container-index alignment, so the
+		// decoded list carries one trailing empty container entry. The
+		// device-bearing entries must round-trip unchanged.
+		assert.Assert(t, len(decoded[PPUDevice]) >= 1)
+		assert.DeepEqual(t, decoded[PPUDevice][0], pd[PPUDevice][0])
 	})
 
 	t.Run("no device writes nothing", func(t *testing.T) {

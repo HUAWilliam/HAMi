@@ -818,6 +818,80 @@ aiast 故障自愈给节点加 `aiph-unschedulable` 污点 + cordon 并
 第三场景关键：确认 `HAMI_NODELOCK_EXPIRE` 锁不会因 Pod 被
 aiast 驱逐而残留（无需等 30s 过期）。
 
+### 7.5 调度增强：布局+拓扑注解与卡亲和（v3.7，2026-12-11 实测）
+
+**动机**：MIG 实例在多卡间切分后，v2.1 的倒序 FirstFit 无卡归属概念——
+多实例容器可能被排到互连性能最差的跨卡组合（如 ppu0-ppu15 仅 SYS=1），
+单卡 2×MIG 的业务（推理双实例）也无法保证同卡聚集。
+
+**组件与数据流**：
+
+```
+ppu-smi -L / topo -m                    HAMi scheduler
+      │                                        ▲
+      ▼                                         │ node watch
+annotator（周期，fingerprint 去重）             │
+      │ MergePatch                              │
+      ▼                                         │
+node 注解 alibabacloud.com/ppu-mig-layout ──────┘
+{version, node, updatedAt,
+ devices:[{id,card,numa,spec,gi,ci}],           ← 布局（CustomInfo 来源）
+ topology:{pairs:[{a,b,score}]}}                ← 卡间互连分数
+```
+
+- **annotator**（`cmd/ppu-mig-device-plugin/annotator.go`，随插件
+  systemd 部署）：周期（`--topo-annotate-interval`，默认 5min）
+  收集全卡 compute instances + `topo -m` 矩阵，fingerprint 未变
+  跳过 patch；`--kubeconfig`/`--node-name` 显式传参（本机
+  `/etc/kubernetes/admin.conf`）；
+- **拓扑分映射**：`ICN<n>`=n×100 > `PIX`=10 > `PXB`=9 > `PHB`=8
+  > `NODE`=5 > `SYS`=1；非对称矩阵取两方向较强者；`topo -m` 列
+  对齐按"表头首列名 ↔ 数据列 index-1"（实测 810E 输出格式）；
+- **PPU 后端解析**（`pkg/device/ppu/layout.go`）：GetNodeDevices 按
+  allocatable 实例序与注解 devices 声明序对齐，填充
+  `CustomInfo["ppuCard"]`（int）/`CustomInfo["ppuDeviceID"]`（如
+  `ppu0-gi4-ci0`）与 `Numa`；布局漂移时多出实例无卡归属（Fit 安全
+  退化，不会错挂卡号）；
+- **Fit 卡亲和分派**（`gpuPolicy` = pod 注解
+  `hami.io/gpu-scheduler-policy` 或集群默认）：
+  - `topology-aware`：单实例取边缘卡；多实例 C(n,k) 枚举组合取
+    pair 分数最高（同卡 +300 加权；枚举超 10 万组退化贪心）；
+  - `spread`：每实例一张卡（`pickSpread`），空闲卡不足时 Fit
+    失败返回（不静默降级）；
+  - 默认（binpack）：尽量少卡数，单卡 tightest-fit 优先，卡间
+    tie 高卡号胜出（`pickBinpack`）；
+  - 无卡归属（无注解/漂移）：保持 v2.1 倒序 FirstFit；
+- **ScoreNode 碎片感知**：聚合度分 `(N-K)/(N-1)`（N=同 spec 实例
+  数，K=占用卡数）——同卡聚合打高分、碎片化打低分；
+  `PolicyNeutralScore()` 实现使其在 binpack/spread 两极性下均由
+  `OverrideScore` ±10000 正确排序；
+- **诊断日志**（InfoS 级，保留）：`Fit dispatch` 输出
+  branch/candidates/hasCardInfo/gpuPolicy/cards——本次排障实锤
+  走哪个分支的依据。
+
+**E2E 实测**（810E，ppu0+ppu1 各 2×`28u.4g48gb`，集群默认
+`gpuPolicy=spread`，hami-scheduler 滚动升级新二进制后）：
+
+| 场景 | 预期 | 实测 | 证据 |
+|---|---|---|---|
+| 单容器 2×28u（spread） | 跨卡 | **通过** | Fit dispatch `branch="spread" candidates=4`；分配 `-3@card1 + -1@card0`（ppu1-gi4 + ppu0-gi4） |
+| 单实例递减 ×4 | 依次占用 | **通过** | A→-3@ppu1，B→-2@ppu1，C→-1@ppu0，D→-0@ppu0（candidates 4→3→2→1） |
+| 超卖防护（第 5 个 Pod） | Pending | **通过** | `FailedScheduling: 1 Insufficient alibabacloud.com/ppu-28u.4g48gb` |
+| 资源释放恢复 | 删后可调度 | **通过** | 删除全部 Pod 后新建 Pod 立即 Ready |
+| pod 记账注解 | 含虚拟设备 | **通过** | `hami.io/ppu-devices-allocated="<node>-ppu-28u.4g48gb-3,...;-1,...;..."` |
+| 布局注解实时性 | 插件重启即刷 | **通过** | systemd restart → 注解 17→18 devices（4 MIG），Numa/score 全量正确 |
+
+**已知限制（重申 §7.4a 风险 3）**：HAMi 的卡亲和决策作用于**记账层**
+（虚拟设备选择），kubelet 侧 device plugin 分配（容器 env）与之
+解耦——K8s device plugin 协议无"外部指定 device ID"通道，架构限制
+维持。实测中 spread 决策 `-3@ppu1 + -1@ppu0` 跨卡正确，而容器 env
+由 kubelet 独立选择。单实例/记账/防超卖不受影响。
+
+**排障记录（教训）**：滚动升级期间旧 scheduler（stale devsm 缓存
++ 中间版本二进制）曾输出同卡分配的异常日志；重建（rollout restart）
+后 Fit dispatch 日志实锤 spread 分支正确。**滚动升级后必须以
+`Fit dispatch` 日志验证分支行为**，不能只看 `device allocate success`。
+
 ---
 
 ## 8. 分阶段实施
@@ -826,6 +900,7 @@ aiast 驱逐而残留（无需等 30s 过期）。
 |---|---|---|---|
 | P1 | 整卡调度（单规格）+ 注册接线 + 单测 | 可在灵骏池调度整卡 Pod | **完成**（810E 真机验收通过，§7.4） |
 | P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；**MIG 端到端经自研 `cmd/ppu-mig-device-plugin` 在 810E 打通**（§7.4a）；M890P 原生插件路径待验 |
+| P2.5 | 调度增强（v3.7）：annotator 布局+拓扑注解、PPU 后端 CustomInfo 解析、Fit 卡亲和分派（topology-aware/spread/binpack）、ScoreNode 碎片感知、Fit dispatch 诊断日志 | 卡亲和调度上线 | **完成**（§7.5 E2E 实测：spread 跨卡/超卖防护/释放恢复全过，2026-12-11） |
 | P3（后续，不在本评审范围） | ① per-规格 ResourceQuota（扩展 `ResourceNames` 为列表）；② 超节点拓扑承接：将阿里超节点层级标签映射到 `--topology-tier-labels`/superpod 体系，验证成组调度在 HAMi 侧的等价性（§6.6）；③ HAMi 动态管理 MIG 实例（经 `ppu-smi`，接口随 SDK 版本变化，需版本探测与兼容层）；④ `gpu-scheduler-policy` 细化 | 另立设计 |
 
 ---

@@ -374,9 +374,26 @@ systemctl enable --now ppu-mig-device-plugin
 |---|---|---|
 | `--report-whole-cards` | off | **接管模式**：整卡 + MIG 全量上报，MIG 已切卡自动从整卡清单剔除。810E 必开，替代官方插件 |
 | `--enumerate-interval` | 30s | 枚举周期（实测 10s，MIG 变更快反映到节点资源） |
+| `--kubeconfig` | in-cluster | **annotator** 的 kubeconfig 路径；非 K8s 内部署（systemd）必传（如 `/etc/kubernetes/admin.conf`） |
+| `--node-name` | hostname -s | annotator 写注解的目标节点名；k8s 节点名与主机名不一致时必传 |
+| `--topo-annotate-interval` | 5m | annotator 布局+拓扑注解刷新周期（fingerprint 未变跳过 patch） |
 | `--ppu-smi` | /usr/bin/ppu-smi | ppu-smi 路径 |
 | `--resource-prefix` | alibabacloud.com/ | 资源名前缀，须与 HAMi values 一致 |
 | `--device-plugin-dir` | /var/lib/kubelet/device-plugins | kubelet 插件注册目录 |
+
+**注解**（annotator 写入节点，`kubectl get node -o json` 可见）：
+
+```
+alibabacloud.com/ppu-mig-layout:
+  {"version":1,"node":"<name>","updatedAt":"...",
+   "devices":[{"id":"ppu0-gi0-ci0","card":0,"numa":4,"spec":"ppu-28u.4g48gb"},...],
+   "topology":{"pairs":[{"a":"ppu0","b":"ppu1","score":10},...]}}
+```
+
+HAMi scheduler 的 PPU 后端解析该注解获得每实例的卡归属（`ppuCard`）
+与 NUMA 拓扑，实现卡亲和调度（binpack/spread/topology-aware 分派）
+与 ScoreNode 碎片感知。**注解缺失时 Fit 安全退化为倒序 FirstFit**
+（v2.1 行为），不影响调度可用性。
 
 **③ 确认官方插件不存在**（接管模式不与官方插件并存，会双重上报）：
 
@@ -397,6 +414,30 @@ journalctl -u ppu-mig-device-plugin -n 5
 kubectl get node -o jsonpath='{.items[0].status.allocatable}'
 # 预期含："alibabacloud.com/ppu":"15" 与 "alibabacloud.com/ppu-28u.4g48gb":"2"
 ```
+
+**⑤ 调度增强验收（卡亲和，v3.7+）**：插件启动后 ~1 个 annotator
+周期（默认 5min；重启插件立即触发）应写出布局注解：
+
+```bash
+kubectl get node <node> -o jsonpath='{.metadata.annotations.alibabacloud\.com/ppu-mig-layout}' \
+  | python3 -m json.tool | head -20
+# 预期：devices 含全部 MIG 实例（id/card/numa/spec/gi），
+#       topology.pairs 为全卡对 (a,b,score) 列表
+
+# 业务 Pod 调度后，确认 hami-scheduler 卡亲和分支：
+kubectl -n kube-system logs deploy/hami-scheduler -c vgpu-scheduler-extender \
+  --since=5m | grep "Fit dispatch"
+# 预期示例（集群默认 spread，多实例跨卡）：
+#   "Fit dispatch" branch="spread" candidates=4 hasCardInfo=true
+#     gpuPolicy="spread" nums=2 cards=["<node>-...-3@1",...,"-0@0"]
+```
+
+policy 由 pod 注解 `hami.io/gpu-scheduler-policy` 或集群默认
+（`--gpu-scheduler-policy`）决定：`topology-aware`（多实例组合
+取互连分数最优，同卡 +300 加权）/ `spread`（每实例一卡，空闲卡
+不足时该容器调度失败）/ 默认 binpack（尽量同卡聚集，卡间
+tie 高卡号胜出）。注解缺失或布局漂移时 Fit 安全退化为倒序
+FirstFit（v2.1 行为），不影响可用性。
 
 ## 2.5 从 HAMi 调用（业务 Pod）
 

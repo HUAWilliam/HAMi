@@ -128,6 +128,9 @@ func main() {
 	prefix := flag.String("resource-prefix", "alibabacloud.com/", "extended resource 前缀")
 	interval := flag.Duration("enumerate-interval", 30*time.Second, "枚举间隔")
 	reportWhole := flag.Bool("report-whole-cards", false, "接管模式：整卡 + MIG 全量上报（MIG 已切卡从整卡清单剔除），替代 ack-ppu-device-plugin")
+	kubeconfig := flag.String("kubeconfig", "", "K8s kubeconfig 路径（为空时尝试 in-cluster 配置；两者都不可用时布局注解功能跳过，插件照常运行）")
+	nodeName := flag.String("node-name", "", "节点名（为空时用主机名；DaemonSet 部署建议经 downward API 注入 spec.nodeName）")
+	topoInterval := flag.Duration("topo-annotate-interval", 5*time.Minute, "布局+拓扑注解采集间隔")
 	flag.Parse()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -140,8 +143,13 @@ func main() {
 		cancel()
 	}()
 
+	enumerator := &Enumerator{PPUSmiPath: *ppuSmiPath}
+	if anno := NewAnnotator(enumerator, resolveNodeName(*nodeName), *kubeconfig); anno != nil {
+		go anno.Run(ctx, *topoInterval)
+	}
+
 	m := &manager{
-		enumerator:       &Enumerator{PPUSmiPath: *ppuSmiPath},
+		enumerator:       enumerator,
 		prefix:           *prefix,
 		devDirPath:       *devDir,
 		interval:         *interval,

@@ -33,6 +33,7 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 
 	corev1 "k8s.io/api/core/v1"
@@ -368,12 +369,18 @@ func (dev *PPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, erro
 	// device indexes keep virtual ids and accounting reproducible after a
 	// driver re-partition that keeps the spec set.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].spec < entries[j].spec })
+	layout := parseLayoutIndex(&n)
 	nodedevices := []*device.DeviceInfo{}
 	index := uint(0)
 	for _, entry := range entries {
 		devmem := dev.specMemory(entry.spec, &n)
+		var layoutDevs []LayoutDevice
+		if layout != nil {
+			layoutDevs = layout.bySpec[entry.spec]
+		}
+		group := make([]*device.DeviceInfo, 0, entry.count)
 		for i := int64(0); i < entry.count; i++ {
-			nodedevices = append(nodedevices, &device.DeviceInfo{
+			info := &device.DeviceInfo{
 				ID:           fmt.Sprintf("%s-%s-%d", n.Name, entry.spec, i),
 				Index:        index,
 				Count:        1,
@@ -382,9 +389,22 @@ func (dev *PPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, erro
 				Numa:         0,
 				Health:       true,
 				DeviceVendor: PPUCommonWord,
-			})
+			}
+			// 布局注解按声明序与 allocatable 实例序号对齐；漂移（插件
+			// 尚未刷新或重切分瞬间）时多出的实例无卡归属，Fit 退化为
+			// 倒序 FirstFit，不会错挂卡号。
+			if i < int64(len(layoutDevs)) {
+				ld := layoutDevs[i]
+				info.Numa = ld.Numa
+				info.CustomInfo = map[string]any{
+					CustomInfoCard:     ld.Card,
+					CustomInfoDeviceID: ld.ID,
+				}
+			}
+			group = append(group, info)
 			index++
 		}
+		nodedevices = append(nodedevices, group...)
 	}
 	for _, info := range nodedevices {
 		klog.V(4).InfoS("Registered ppu device", "node", n.Name, "id", info.ID, "type", info.Type, "devmem", info.Devmem)
@@ -461,9 +481,39 @@ func (dev *PPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]s
 	return *annoinput
 }
 
+// ScoreNode returns a fragmentation score for this node's placement of the
+// pod (higher is better). It counts how many instances the pod was given
+// (N) and how many cards they span (K): packing more instances onto fewer
+// cards scores (N-K)/(N-1), reaching 1 when the request lands entirely on
+// one card. Any instance without card metadata (missing layout annotation)
+// or a single-instance request scores 0.
+//
+// Implementing PolicyNeutralScore declares the score policy-independent;
+// policy.OverrideScore weights it +10000 under Binpack (packed nodes win)
+// and -10000 under Spread (scattered nodes win), mirroring the other
+// policy-neutral backends.
 func (dev *PPUDevices) ScoreNode(node *corev1.Node, podDevices device.PodSingleDevice, previous []*device.DeviceUsage, policy string) float32 {
-	return 0
+	total := 0
+	cards := make(map[int]bool)
+	for _, ctrDevs := range podDevices {
+		for _, cd := range ctrDevs {
+			card, ok := cd.CustomInfo[CustomInfoCard].(int)
+			if !ok || card < 0 {
+				return 0
+			}
+			cards[card] = true
+			total++
+		}
+	}
+	if total <= 1 {
+		return 0
+	}
+	return float32(total-len(cards)) / float32(total-1)
 }
+
+// PolicyNeutralScore marks ScoreNode as returning a policy-independent
+// "higher is better" score, so OverrideScore adapts it to the active policy.
+func (dev *PPUDevices) PolicyNeutralScore() {}
 
 func (dev *PPUDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
@@ -477,6 +527,15 @@ func (dev *PPUDevices) Fit(devices []*device.DeviceUsage, request device.Contain
 	klog.InfoS("Allocating device for container request", "pod", klog.KObj(pod), "card request", k, "spec", spec)
 	tmpDevs := make(map[string]device.ContainerDevices)
 	reason := make(map[string]int)
+	annotations := map[string]string{}
+	if pod != nil {
+		annotations = pod.GetAnnotations()
+	}
+
+	// Collect candidates in backward order (v2.1 semantics preserved for
+	// the layout-less fallback), keeping the original rejection reasons.
+	candidates := make([]fitCandidate, 0, len(devices))
+	hasCardInfo := true
 	for i, d := range slices.Backward(devices) {
 		if !d.Health {
 			reason[common.CardNotHealth]++
@@ -488,7 +547,7 @@ func (dev *PPUDevices) Fit(devices []*device.DeviceUsage, request device.Contain
 			klog.V(5).InfoS(common.CardTypeMismatch, "pod", klog.KObj(pod), "device", d.ID, "device type", d.Type, "requested spec", spec)
 			continue
 		}
-		if !device.CheckUUID(pod.GetAnnotations(), d.ID, PPUUseUUID, PPUNoUseUUID, PPUCommonWord) {
+		if !device.CheckUUID(annotations, d.ID, PPUUseUUID, PPUNoUseUUID, PPUCommonWord) {
 			reason[common.CardUUIDMismatch]++
 			klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", d.ID, "current device info is:", *d)
 			continue
@@ -498,24 +557,70 @@ func (dev *PPUDevices) Fit(devices []*device.DeviceUsage, request device.Contain
 			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
 			continue
 		}
-		if k.Nums > 0 {
-			k.Nums--
-			tmpDevs[k.Type] = append(tmpDevs[k.Type], device.ContainerDevice{
-				Idx:  int(d.Index),
-				UUID: d.ID,
-				Type: spec,
-			})
+		card := deviceCard(d)
+		if card < 0 {
+			hasCardInfo = false
 		}
-		if k.Nums == 0 {
-			klog.V(4).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs)
-			return true, tmpDevs, ""
+		candidates = append(candidates, fitCandidate{usage: d, card: card})
+	}
+
+	if int64(len(candidates)) < k.Nums {
+		if len(candidates) > 0 {
+			reason[common.AllocatedCardsInsufficientRequest] = len(candidates)
+			klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(candidates))
 		}
+		return false, tmpDevs, common.GenReason(reason, len(devices))
 	}
-	if len(tmpDevs[k.Type]) > 0 {
-		reason[common.AllocatedCardsInsufficientRequest] = len(tmpDevs[k.Type])
-		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
+
+	gpuPolicy := util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod)
+
+	var picked []fitCandidate
+	branch := "default"
+	switch {
+	case hasCardInfo && util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyTopology):
+		branch = "topology"
+		picked = pickTopology(candidates, k.Nums, nodeInfo)
+	case hasCardInfo && util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicySpread):
+		branch = "spread"
+		var ok bool
+		picked, ok = pickSpread(candidates, k.Nums)
+		if !ok {
+			reason[common.AllocatedCardsInsufficientRequest] = len(candidates)
+			klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "hint", "spread needs one card per instance")
+			return false, tmpDevs, common.GenReason(reason, len(devices))
+		}
+	case hasCardInfo:
+		// Default (binpack/mutex): pack onto as few cards as possible.
+		branch = "binpack"
+		picked = pickBinpack(candidates, k.Nums)
+	default:
+		// No layout annotation: keep the v2.1 backward first-fit.
+		picked = candidates[:k.Nums]
 	}
-	return false, tmpDevs, common.GenReason(reason, len(devices))
+	klog.InfoS("Fit dispatch", "pod", klog.KObj(pod), "branch", branch, "candidates", len(candidates), "hasCardInfo", hasCardInfo, "gpuPolicy", gpuPolicy, "nums", k.Nums, "cards", fitCandidateCards(candidates))
+
+	for _, c := range picked {
+		cd := device.ContainerDevice{
+			Idx:  int(c.usage.Index),
+			UUID: c.usage.ID,
+			Type: spec,
+		}
+		if c.card >= 0 {
+			cd.CustomInfo = map[string]any{CustomInfoCard: c.card}
+		}
+		tmpDevs[k.Type] = append(tmpDevs[k.Type], cd)
+	}
+	klog.V(4).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs, "gpuPolicy", gpuPolicy)
+	return true, tmpDevs, ""
+}
+
+// fitCandidateCards renders candidate cards for diagnostics.
+func fitCandidateCards(candidates []fitCandidate) []string {
+	cards := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		cards = append(cards, fmt.Sprintf("%s@%d", c.usage.ID, c.card))
+	}
+	return cards
 }
 
 func (dev *PPUDevices) LockNode(n *corev1.Node, p *corev1.Pod) error {
