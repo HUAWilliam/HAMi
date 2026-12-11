@@ -101,7 +101,9 @@ cmd_enable() {
     fail "$dev is still held (fuser); run '$0 drain $card' first"
   fi
   "$PPU_SMI" -mig 1 -i "$card"
-  "$PPU_SMI" mig -cgi "$specs" -C
+  # -i 限定目标卡：实测 ppu-smi mig 的 -cgi 不带 -i 时作用域是全部
+  # MIG-enabled 卡，多卡组内会误切其他卡（810E 演练实锤）。
+  "$PPU_SMI" mig -i "$card" -cgi "$specs" -C
   log "card $card: MIG enabled with GI [$specs]"
   "$PPU_SMI" -L
   log "next: $0 verify   # 等 device plugin / annotator 刷新并三方核对"
@@ -127,6 +129,8 @@ cmd_disable() {
 # ---------------------------------------------------------------------------
 # verify 三方核对：ppu-smi 实际切分 / 节点布局注解 / node allocatable。
 # 一致才退出 0；超时退出 1（附排查提示）。
+# 注：jsonpath 必须用 escaped-dot 写法（quoted-key `['a.com/key']` 在
+# kubectl v1.28 实测返回空，810E 演练实锤）。
 cmd_verify() {
   need_root
   local timeout="$VERIFY_TIMEOUT" waited=0
@@ -151,21 +155,31 @@ cmd_verify() {
 
   log "waiting up to ${timeout}s for annotator (${ANNOTATION_KEY}) and allocatable to converge ..."
   while [ "$waited" -lt "$timeout" ]; do
-    local anno_migs anno_raw
-    anno_raw=$(kctl get node "$(node_name)" -o jsonpath="{.metadata.annotations['${ANNOTATION_KEY}']}" 2>/dev/null || true)
     # 注解 devices 里 MIG 实例（id 形如 ppuN-giG-ciC）计数。
-    anno_migs=$(echo "$anno_raw" | grep -o '"id":"ppu[0-9]*-gi[0-9]*-ci[0-9]*"' | wc -l || true)
-    if [ -n "$anno_raw" ] && [ "$anno_migs" -ge 0 ]; then
-      if [ "$anno_migs" -eq "$smi_migs" ]; then
-        log "annotation converged: ${anno_migs} MIG instance(s) match ppu-smi"
-        break
-      fi
+    local anno_migs
+    anno_migs=$(kctl get node "$(node_name)" \
+      -o jsonpath='{.metadata.annotations.alibabacloud\.com/ppu-mig-layout}' 2>/dev/null \
+      | grep -o '"id":"ppu[0-9]*-gi[0-9]*-ci[0-9]*"' | wc -l || true)
+    # allocatable 里全部 ppu-<spec> MIG 资源实例数之和。
+    local alloc_migs
+    alloc_migs=$(kctl get node "$(node_name)" -o json 2>/dev/null | python3 -c "
+import json,sys
+try:
+    n=json.load(sys.stdin)
+    print(sum(int(v) for k,v in n['status']['allocatable'].items()
+              if k.startswith('alibabacloud.com/ppu-')))
+except Exception:
+    print(-1)
+" || true)
+    if [ "$anno_migs" -eq "$smi_migs" ] 2>/dev/null && [ "$alloc_migs" -eq "$smi_migs" ] 2>/dev/null; then
+      log "converged: annotation=${anno_migs} allocatable=${alloc_migs} ppu-smi=${smi_migs} MIG instance(s) match"
+      break
     fi
     sleep 10; waited=$((waited + 10))
   done
 
   [ "$waited" -lt "$timeout" ] \
-    || fail "annotation/allocatable did not converge in ${timeout}s. Check: 1) ppu-mig-device-plugin pod logs 2) annotator (--topo-annotate-interval, 默认 5 分钟) 3) kubectl describe node 事件"
+    || fail "annotation/allocatable did not converge in ${timeout}s (smi=${smi_migs} anno=${anno_migs:-?} alloc=${alloc_migs:-?}). Check: 1) ppu-mig-device-plugin 服务日志 (journalctl -u ppu-mig-device-plugin) 2) annotator 周期（--topo-annotate-interval，默认 5 分钟）3) kubectl describe node 事件"
 
   log "== node allocatable（PPU 相关）=="
   kctl get node "$(node_name)" -o json \

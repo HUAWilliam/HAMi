@@ -719,5 +719,10 @@ Fit picked    pod=... branch=spread  picked=[...-1@0] score=0 hint="..."
 | `PPULayoutCollectFailed` | Warning | ppu-smi 采集失败，注解保留旧值 |
 | `PPULayoutPatchFailed` | Warning | 节点注解写入失败 |
 
+事件同 reason 进程内 10 分钟节流：**连续两次布局变化（如演练
+drain→disable 中 19→18 devices）只发首条事件**，第二次仅打
+annotator 日志（`journalctl -u ppu-mig-device-plugin` 每次更新都有
+`layout annotation updated` 行）。事件是提醒不是审计流水。
+
 出现 `PPUMigLayoutMissing` 时按序排查：ppu-mig-device-plugin 运行
 状态 → `kubectl get node -o yaml` 注解 → `ppu-smi -L`。
