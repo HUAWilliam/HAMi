@@ -23,6 +23,7 @@ limitations under the License.
 package ppu
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -489,6 +490,21 @@ func (dev *PPUDevices) CheckHealth(devType string, n *corev1.Node) (bool, bool) 
 		}
 		total += count
 		fingerprint = append(fingerprint, fmt.Sprintf("%s:%d", spec, count))
+	}
+	// The layout annotation's UpdatedAt joins the fingerprint so an
+	// annotation-only patch also re-registers. GetNodeDevices snapshots
+	// CustomInfo card numbers at registration time; the annotator runs on a
+	// 5-minute cycle while the device plugin enumerates every 10s, so after a
+	// re-partition the allocatable fingerprint changes long before the
+	// annotation arrives. Without this the stale card numbers (or none at
+	// all, for a brand-new MIG spec) persist until the next allocatable
+	// change (810E 64u first-cut field report: hasCardInfo=false degraded
+	// scheduling to the default first-fit branch).
+	if raw := n.Annotations[LayoutAnnotationKey]; raw != "" {
+		var anno LayoutAnnotation
+		if err := json.Unmarshal([]byte(raw), &anno); err == nil && anno.UpdatedAt != "" {
+			fingerprint = append(fingerprint, "layout@"+anno.UpdatedAt)
+		}
 	}
 	sort.Strings(fingerprint)
 	return device.AllocatableHealth(devType, n.Name, total, total, strings.Join(fingerprint, ","))

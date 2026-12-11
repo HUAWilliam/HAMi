@@ -35,6 +35,8 @@
 """
 
 import argparse
+import json
+import subprocess
 import sys
 
 # 切分档位：键 → (ppu-smi -cgi 档位串, 供给的资源名, 每卡实例数)
@@ -149,13 +151,109 @@ def self_test():
         raise SystemExit('self-test: unknown spec not rejected')
     except ValueError:
         pass
+    # 变更集：现状 ppu0/ppu1 已 2×28u，目标 12 整卡 + 8×28u →
+    # 复用 [0,1]，新增 2 张整卡（低卡号），不改已有 MIG 卡。
+    diff = plan_changes((12, 4, 0), {0, 1}, set(), set(range(2, 16)))
+    assert diff == ([2, 3], [], [], []), diff
+    # 无变更：目标与现状一致。
+    diff = plan_changes((14, 2, 0), {0, 1}, set(), set(range(2, 16)))
+    assert diff == ([], [], [], []), diff
+    # 缩减：现状 4 张 4g48gb（0-3）+ 1 张 8g96gb（5），目标全整卡 →
+    # 全部回收（4g48gb 高卡号先收）。
+    diff = plan_changes((16, 0, 0), {0, 1, 2, 3}, {5}, set(range(6, 16)) | {4})
+    assert diff == ([], [], [3, 2, 1, 0], [5]), diff
+    # 转换：现状 2 张 4g48gb + 1 张 8g96gb + 1 整卡（4 卡节点），目标
+    # 全部 4g48gb → 回收的 8g96gb 卡并入候选池供新切分。
+    diff = plan_changes((0, 4, 0), {0, 1}, {2}, {3})
+    assert diff == ([2, 3], [], [], [2]), diff
     print('self-test OK')
+
+
+def read_current(node):
+    """kubectl 读节点布局注解，解析现状卡分组。
+
+    返回 (updatedAt, m4_cards, m8_cards, whole_cards)。jsonpath 用
+    escaped-dot 写法（quoted-key 在 kubectl v1.28 返回空，演练实锤）。
+    """
+    jp = '{.metadata.annotations.alibabacloud\\.com/ppu-mig-layout}'
+    raw = subprocess.check_output(
+        ['kubectl', 'get', 'node', node, '-o', 'jsonpath=' + jp],
+        stderr=subprocess.STDOUT).decode()
+    anno = json.loads(raw)
+    m4, m8, whole = set(), set(), set()
+    for d in anno['devices']:
+        spec, card = d['spec'], d['card']
+        if spec == 'ppu':
+            whole.add(card)
+        elif spec == 'ppu-28u.4g48gb':
+            m4.add(card)
+        elif spec == 'ppu-64u.8g96gb':
+            m8.add(card)
+    return anno['updatedAt'], m4, m8, whole
+
+
+def plan_changes(plan, m4_now, m8_now, whole_now):
+    """目标 (W, F, E) 对现状分组求最小变更集。
+
+    复用已有同档位 MIG 卡（保留低卡号）；缩减回收高卡号；新增从
+    整卡池选（低卡号优先），回收释放的卡并入候选池（支持跨档位
+    转换，如 8g96gb 卡转 4g48gb）。返回 (add4, add8, del4, del8)。
+    """
+    W, F, E = plan
+    keep4 = m4_now if F >= len(m4_now) else set(sorted(m4_now)[:F])
+    keep8 = m8_now if E >= len(m8_now) else set(sorted(m8_now)[:E])
+    del4 = sorted(m4_now - keep4, reverse=True)
+    del8 = sorted(m8_now - keep8, reverse=True)
+    pool = sorted(whole_now | set(del4) | set(del8))
+    need4 = max(0, F - len(keep4))
+    need8 = max(0, E - len(keep8))
+    add4 = pool[:need4]
+    add8 = pool[need4:need4 + need8]
+    return add4, add8, del4, del8
+
+
+def render_diff(anno_updated, m4_now, m8_now, whole_now, plan, cards):
+    W, F, E = plan
+    add4, add8, del4, del8 = plan_changes(plan, m4_now, m8_now, whole_now)
+    lines = []
+    lines.append('现状（注解 %s）: 整卡 %d 张 %s + 2x4g48gb %s + 8g96gb %s' % (
+        anno_updated, len(whole_now), sorted(whole_now), sorted(m4_now), sorted(m8_now)))
+    lines.append('目标: 整卡 %d + 2x4g48gb %d 卡 + 8g96gb %d 卡（共 %d 卡）' % (W, F, E, cards))
+    changed = bool(add4 or add8 or del4 or del8)
+    if not changed:
+        lines.append('变更集: 无（现状已满足目标布局）')
+        return '\n'.join(lines)
+    lines.append('变更集（保持不动: 4g48gb %s / 8g96gb %s）：' % (
+        sorted(set(m4_now) - set(del4)), sorted(set(m8_now) - set(del8))))
+    if del4 or del8:
+        lines.append('  # 回收（先收再切，释放的卡可复用）')
+        if del4:
+            lines.append('  ./ppu-mig-ctl.sh drain %s' % ' '.join(map(str, del4)))
+            for c in del4:
+                lines.append('  ./ppu-mig-ctl.sh disable %d' % c)
+        if del8:
+            lines.append('  ./ppu-mig-ctl.sh drain %s' % ' '.join(map(str, del8)))
+            for c in del8:
+                lines.append('  ./ppu-mig-ctl.sh disable %d' % c)
+        lines.append('  ./ppu-mig-ctl.sh verify')
+        lines.append('  ./ppu-mig-ctl.sh restore')
+    if add4 or add8:
+        lines.append('  # 新切分')
+        lines.append('  ./ppu-mig-ctl.sh drain %s' % ' '.join(map(str, add4 + add8)))
+        for c in add4:
+            lines.append('  ./ppu-mig-ctl.sh enable %d 4g48gb,4g48gb' % c)
+        for c in add8:
+            lines.append('  ./ppu-mig-ctl.sh enable %d 8g96gb' % c)
+        lines.append('  ./ppu-mig-ctl.sh verify')
+        lines.append('  ./ppu-mig-ctl.sh restore')
+    return '\n'.join(lines)
 
 
 def main():
     ap = argparse.ArgumentParser(description='810E PPU MIG 静态布局规划器（B 层）')
     ap.add_argument('--demand', help='需求向量，如 "ppu=4,ppu-28u.4g48gb=6"')
     ap.add_argument('--demand-file', help='从文件读需求（同 --demand 格式，# 注释行忽略）')
+    ap.add_argument('--current', metavar='NODE', help='读节点 %s 注解解析现状，输出最小变更集（kubectl 须可用）' % '布局')
     ap.add_argument('--cards', type=int, default=16, help='节点卡数（默认 16）')
     ap.add_argument('--demo', action='store_true', help='内置场景演示')
     ap.add_argument('--self-test', action='store_true', help='内置断言自检')
@@ -196,6 +294,16 @@ def main():
         print('ERROR: %s' % e, file=sys.stderr)
         sys.exit(2)
     plan, key = solve(demand, args.cards)
+
+    if args.current:
+        try:
+            anno_updated, m4_now, m8_now, whole_now = read_current(args.current)
+        except Exception as e:
+            print('ERROR: 读节点 %s 布局注解失败: %s（export KUBECONFIG?）' % (args.current, e), file=sys.stderr)
+            sys.exit(2)
+        print(render_diff(anno_updated, m4_now, m8_now, whole_now, plan, args.cards))
+        return
+
     print(render(demand, args.cards, plan, key))
 
 

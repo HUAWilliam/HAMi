@@ -644,9 +644,17 @@ MIG Pod 请求的规格 = **CI 档位名**（`ppu-<ci-spec>`）。
 # 需求向量（HAMi 记账口径，一 Pod 请求单规格）
 python3 ppu-mig-planner.py --demand "ppu=10,ppu-28u.4g48gb=6"   # 10 整卡 Pod + 6 个 28u 实例并发
 python3 ppu-mig-planner.py --demand-file demand.txt              # 文件读（# 注释行忽略）
+python3 ppu-mig-planner.py --demand "ppu=12,ppu-28u.4g48gb=8" --current <node名>   # 读节点布局注解，输出最小变更集
 python3 ppu-mig-planner.py --demo                                # 内置场景演示
 python3 ppu-mig-planner.py --self-test                           # 内置断言自检
 ```
+
+`--current` 模式读节点 `alibabacloud.com/ppu-mig-layout` 注解解析现状
+（整卡/2x4g48gb/8g96gb 分组），与目标布局求**最小变更集**：复用已有
+同档位 MIG 卡、新增从整卡池选（低卡号）、缩减回收高卡号、跨档位转换
+时回收卡并入候选池。810E 实测：现状 14 整卡+2×2x4g48gb 时
+`--demand "ppu=12,ppu-28u.4g48gb=8" --current <node>` 输出
+"保持不动 4g48gb [0,1] + 新切卡 [2,3]"的命令序列。
 
 规划目标（按序，均有 `--self-test` 断言覆盖）：
 
@@ -720,6 +728,9 @@ kubectl describe pod <pod> | tail -5
 810E 机型命中官方插件 MIG 枚举缺陷（MIG device 层 HGML API 缺失）。
 此机型请用**方式二**；MIG 不可用期间整卡调度不受影响。
 
+on 字段），
+旧调度器忽略不识别的注解内容即可，无需清理。
+
 ### C.7 调度可解释性与告警事件（v3.8 起）
 
 调度器对每次 PPU 分配打两行日志（`kubectl logs -n kube-system
@@ -752,3 +763,38 @@ annotator 日志（`journalctl -u ppu-mig-device-plugin` 每次更新都有
 
 出现 `PPUMigLayoutMissing` 时按序排查：ppu-mig-device-plugin 运行
 状态 → `kubectl get node -o yaml` 注解 → `ppu-smi -L`。
+
+### C.8 升级回滚（hostPath subPath 部署，810E 实测）
+
+**部署前先备份**（每次替换二进制前执行，md5 记录在案）：
+
+```bash
+cp -f /root/hami/bin/scheduler /root/ppu-test/scheduler.bak-$(date +%m%d-%H%M)
+md5sum /root/ppu-test/scheduler.bak-*
+```
+
+**回滚调度器**（inode 替换 + 滚动重启，与部署同法）：
+
+```bash
+rm -f /root/hami/bin/scheduler
+cp /root/ppu-test/scheduler.bak-<备份文件名> /root/hami/bin/scheduler
+kubectl -n kube-system rollout restart deployment/hami-scheduler
+kubectl -n kube-system rollout status deployment/hami-scheduler --timeout=180s
+```
+
+**回滚插件**（systemd 服务）：
+
+```bash
+systemctl stop ppu-mig-device-plugin
+cp /root/ppu-test/ppu-mig-device-plugin.bak-<备份文件名> /root/ppu-test/ppu-mig-device-plugin
+systemctl start ppu-mig-device-plugin
+journalctl -u ppu-mig-device-plugin --since -1min   # 确认 serving 行
+```
+
+**回滚后自检**：`Fit dispatch`/`Fit picked` 日志正常出（C.7）、
+`kubectl get node` 的 PPU allocatable 与 `ppu-smi -L` 一致（附录 A
+verify 三方核对）、无 `PPUMigLayoutMissing` 事件。
+
+**注**：布局注解（`alibabacloud.com/ppu-mig-layout`）由插件维护，
+随插件回滚自动回到旧版本行为；注解本身向后兼容（version 字段），
+旧调度器忽略不识别的注解内容即可，无需清理。

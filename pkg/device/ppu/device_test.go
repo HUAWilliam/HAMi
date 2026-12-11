@@ -383,8 +383,9 @@ func Test_GenerateResourceRequests(t *testing.T) {
 func testNode(mutate func(*corev1.Node)) *corev1.Node {
 	n := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:   "node1",
-			Labels: map[string]string{PPUMemoryLabel: "98304MiB"},
+			Name:        "node1",
+			Labels:      map[string]string{PPUMemoryLabel: "98304MiB"},
+			Annotations: map[string]string{},
 		},
 		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{}},
 	}
@@ -523,6 +524,42 @@ func Test_CheckHealth(t *testing.T) {
 			n.Status.Allocatable[testMIGPrefix+"4u.4g48gb"] = resource.MustParse("2")
 		})
 		health, needUpdate = dev.CheckHealth(PPUCommonWord, after)
+		assert.Equal(t, health, true)
+		assert.Equal(t, needUpdate, true)
+	})
+
+	t.Run("layout annotation update re-registers with unchanged allocatable", func(t *testing.T) {
+		// 810E 64u first-cut regression: allocatable settles long before the
+		// 5-minute annotator cycle patches the layout, so the new spec's
+		// CustomInfo card numbers would otherwise stay empty until the next
+		// allocatable change.
+		base := func(updatedAt string) *corev1.Node {
+			return testNode(func(n *corev1.Node) {
+				n.Status.Allocatable[testResourceCount] = resource.MustParse("13")
+				n.Status.Allocatable[testMIGPrefix+"64u.8g96gb"] = resource.MustParse("1")
+				n.Annotations[LayoutAnnotationKey] = `{"version":1,"node":"n","updatedAt":"` + updatedAt + `","devices":[],"topology":{"pairs":[]}}`
+			})
+		}
+		health, needUpdate := dev.CheckHealth(PPUCommonWord, base("2026-12-11T09:00:22Z"))
+		assert.Equal(t, health, true)
+		assert.Equal(t, needUpdate, true)
+
+		// Same fingerprint twice: cached, no update.
+		health, needUpdate = dev.CheckHealth(PPUCommonWord, base("2026-12-11T09:00:22Z"))
+		assert.Equal(t, health, true)
+		assert.Equal(t, needUpdate, false)
+
+		// Annotator patches a new updatedAt with identical allocatable.
+		health, needUpdate = dev.CheckHealth(PPUCommonWord, base("2026-12-11T09:05:22Z"))
+		assert.Equal(t, health, true)
+		assert.Equal(t, needUpdate, true)
+
+		// Annotation removed (layout lost): fingerprint changes again.
+		removed := testNode(func(n *corev1.Node) {
+			n.Status.Allocatable[testResourceCount] = resource.MustParse("13")
+			n.Status.Allocatable[testMIGPrefix+"64u.8g96gb"] = resource.MustParse("1")
+		})
+		health, needUpdate = dev.CheckHealth(PPUCommonWord, removed)
 		assert.Equal(t, health, true)
 		assert.Equal(t, needUpdate, true)
 	})
