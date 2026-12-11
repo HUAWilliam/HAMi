@@ -892,6 +892,53 @@ node 注解 alibabacloud.com/ppu-mig-layout ──────┘
 后 Fit dispatch 日志实锤 spread 分支正确。**滚动升级后必须以
 `Fit dispatch` 日志验证分支行为**，不能只看 `device allocate success`。
 
+### 7.6 调度增强二期（v3.8）：可解释性与告警补强（2026-12-11 实测）
+
+**动机**：对照官方 GPU 拓扑感知调度文档，机制层（单实例边缘卡/
+多实例最优组合）已对齐，但两块短板：① 决策不可解释——`Fit
+dispatch` 只打候选列表，运维看不到"选了谁、为什么"；② 拓扑缺失
+**静默退化**——注解丢失时 Fit 无声回落 first-fit，只有 V(4) 日志
+可见，故障可能长期潜伏。
+
+**改动四件**：
+
+1. **`Fit picked` 决策日志**（device.go）：`pickTopology` 改返回
+   `(picked, score)`——单实例 score=被选实例与其他候选总分（最低）；
+   多实例 score=组合两两总分（最高，同卡对=300）；**-1=注解缺失/
+   损坏降级 binpack**（区别于真 0 分组合）；binpack/spread 分支
+   score=0。贪心降级极端候选形态可能凑不齐时 Fit 整单拒绝重走
+   （防少分配记假账）。两行日志（dispatch→picked）完整还原决策链。
+2. **拓扑缺失告警**（GetNodeDevices）："MIG 资源存在 + 布局注解
+   缺失/损坏"时 `EmitNodeWarningEvent`（reason `PPUMigLayoutMissing`，
+   10min 去重窗口）+ InfoS 日志——`kubectl describe node` 直接可见，
+   静默退化变显式告警。整卡节点（无 MIG 资源）不误报。
+3. **annotator 事件化**（v3.8）：布局变化成功→Normal
+   `PPULayoutUpdated`；采集失败→Warning `PPULayoutCollectFailed`；
+   patch 失败→Warning `PPULayoutPatchFailed`。同 reason 进程内
+   10min 节流（`eventMinInterval`），失败场景每 tick 重试但事件
+   不刷屏。
+4. **`ppu-mig-ctl` 运维脚本**（`scripts/ppu-mig-ctl.sh`）：附录 A
+   手动流程封装为 `drain → enable/disable → verify → restore`
+   三步命令。防坑内建：enable 前 `fuser` 硬检查（fd 未释放即拒绝，
+   防半切分态）；verify 等 annotator/allocatable 收敛并三方核对；
+   restore 防"忘记 uncordon/恢复 exporter"。
+
+**实测**（810E，ppu0+ppu1 各 2×28u.4g48gb，滚动更新新二进制
+md5 `fafee910`，2026-12-11）：
+
+| 场景 | 预期 | 实测 | 证据 |
+|---|---|---|---|
+| topology-aware pod 2×28u | 同卡 + score=300 | **通过** | `Fit picked branch="topology" picked=[...-3@1, ...-2@1] score=300`（ppu1 双实例） |
+| spread pod 1×28u | picked 行存在，score=0 | **通过** | `Fit picked branch="spread" picked=[...-1@0] score=0` |
+| 删除布局注解 | 告警事件 | **通过** | 日志 `device.go:392 annotation missing` + Node Event `Warning PPUMigLayoutMissing`（13s 内出现），注解恢复后不再复发 |
+
+**动态 MIG 路线决策**（对照官方文档后的分层结论）：**不复刻**
+NVIDIA 动态 MIG 全量语义——`ppu-smi` 是运维级/整卡级操作、接口随
+SDK 版本漂移、静态实例物理预切天然防 placement 重叠。走三层：
+**A（本阶段）**运维协议强化（ppu-mig-ctl + annotator 事件化）；
+**B（后续）**静态布局规划器（按负载画像离线计算最优切分，经 A 落地）；
+**C（远期）**HAMi 运行时增删实例，等阿里 SDK 支持实例级操作。
+
 ---
 
 ## 8. 分阶段实施
@@ -902,6 +949,7 @@ node 注解 alibabacloud.com/ppu-mig-layout ──────┘
 | P2 | MIG 多规格（本文档全量范围）+ 容量指纹 + 真机验收 | 本设计验收完成 | 编码完成；**整卡链路 810E 实测通过**；**MIG 端到端经自研 `cmd/ppu-mig-device-plugin` 在 810E 打通**（§7.4a）；M890P 原生插件路径待验 |
 | P2.5 | 调度增强（v3.7）：annotator 布局+拓扑注解、PPU 后端 CustomInfo 解析、Fit 卡亲和分派（topology-aware/spread/binpack）、ScoreNode 碎片感知、Fit dispatch 诊断日志 | 卡亲和调度上线 | **完成**（§7.5 E2E 实测：spread 跨卡/超卖防护/释放恢复全过，2026-12-11） |
 | P2.6 | 启动防回归：`InitPPUDevice` 对**完全未配置**的 ppu 块返回 `(nil, nil)`，`InitDevicesWithConfig` 跳过注册；**半配置**（如缺 `migResourcePrefix`）仍 fail-fast。附 scheduler 包 init/sidecar 核算专项测试（`ppu_init_accounting_test.go`，5 用例）与 config 包 PPU opt-in 测试（`ppu_opt_in_test.go`，3 用例） | 无 ppu 块的既有部署升级后 scheduler 仍可启动（否则 `InitDevices` Fatal，P0） | **完成**（scheduler 包全量**首次**通过 51s；23 包全绿，2026-12-11） |
+| P2.7 | 可解释性与告警补强（v3.8，§7.6）：`Fit picked` 决策日志（pickTopology 返回组合分数，-1=注解缺失降级）、`PPUMigLayoutMissing` 拓扑缺失 Node Event（10min 去重）、annotator 事件化（Updated/CollectFailed/PatchFailed）、`ppu-mig-ctl` 运维脚本 | 决策可解释（dispatch→picked 两行还原决策链）；静默退化变显式告警；MIG 切分运维三步化 | **完成**（24 包全绿；810E 实测 topology score=300/告警事件 13s 出现，2026-12-11） |
 | P3（后续，不在本评审范围） | ① per-规格 ResourceQuota（扩展 `ResourceNames` 为列表）；② 超节点拓扑承接：将阿里超节点层级标签映射到 `--topology-tier-labels`/superpod 体系，验证成组调度在 HAMi 侧的等价性（§6.6）；③ HAMi 动态管理 MIG 实例（经 `ppu-smi`，接口随 SDK 版本变化，需版本探测与兼容层）；④ `gpu-scheduler-policy` 细化 | 另立设计 |
 
 ---

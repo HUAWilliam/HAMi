@@ -247,13 +247,18 @@ func pickSpread(candidates []fitCandidate, nums int64) ([]fitCandidate, bool) {
 //（同卡 sameCardScore > ICN2 > ICN1 > ...）。单实例选与其他空闲实例
 // 总分最低者（把高带宽组合留给多实例任务）；多实例枚举组合选两两
 // 总分最高，组合数超上限时退化为贪心。注解解析失败时降级 binpack。
-func pickTopology(candidates []fitCandidate, nums int64, nodeInfo *device.NodeInfo) []fitCandidate {
+//
+// 第二返回值是决策分数，供 Fit picked 日志解释选择依据：
+//   - 单实例：被选实例与其他候选的总分（越低越好）；
+//   - 多实例：被选组合的两两总分（越高越好）；
+//   - 注解缺失/解析失败降级 binpack 时为 -1（区别于真 0 分组合）。
+func pickTopology(candidates []fitCandidate, nums int64, nodeInfo *device.NodeInfo) ([]fitCandidate, int) {
 	idx := (*layoutIndex)(nil)
 	if nodeInfo != nil {
 		idx = parseLayoutIndex(nodeInfo.Node)
 	}
 	if idx == nil {
-		return pickBinpack(candidates, nums)
+		return pickBinpack(candidates, nums), -1
 	}
 	score := func(a, b fitCandidate) int {
 		if a.card == b.card {
@@ -274,14 +279,29 @@ func pickTopology(candidates []fitCandidate, nums int64, nodeInfo *device.NodeIn
 				best, bestSum = i, sum
 			}
 		}
-		return candidates[best : best+1]
+		return candidates[best : best+1], bestSum
 	}
 	if combos := combinationCount(len(candidates), int(nums)); combos <= maxTopologyCombinations {
 		if best := bestTopologyCombination(candidates, nums, score); best != nil {
-			return best
+			return best, combinationTotal(best, score)
 		}
 	}
-	return greedyTopologyCombination(candidates, nums, score)
+	picked := greedyTopologyCombination(candidates, nums, score)
+	if picked == nil {
+		return nil, -1
+	}
+	return picked, combinationTotal(picked, score)
+}
+
+// combinationTotal 返回 picked 组合的两两总分（i<j 每对一次）。
+func combinationTotal(picked []fitCandidate, score func(a, b fitCandidate) int) int {
+	total := 0
+	for i := 0; i < len(picked); i++ {
+		for j := i + 1; j < len(picked); j++ {
+			total += score(picked[i], picked[j])
+		}
+	}
+	return total
 }
 
 // combinationCount 返回 C(n, k)；k 越界返回 0，溢出上限返回

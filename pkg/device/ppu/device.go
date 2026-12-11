@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
@@ -376,6 +377,24 @@ func (dev *PPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, erro
 	// driver re-partition that keeps the spec set.
 	sort.Slice(entries, func(i, j int) bool { return entries[i].spec < entries[j].spec })
 	layout := parseLayoutIndex(&n)
+	if layout == nil {
+		hasMig := false
+		for _, entry := range entries {
+			if migSpecRegex.MatchString(entry.spec) {
+				hasMig = true
+				break
+			}
+		}
+		// 布局注解缺失/损坏而节点带 MIG 资源：调度退化为无卡归属的
+		// FirstFit（v2.1 行为），发 Node 事件提醒运维，否则静默退化
+		// 只在 V(4) 日志里可见。10 分钟去重窗口防刷屏。
+		if hasMig {
+			klog.InfoS("ppu-mig-layout annotation missing or unparsable, card-aware scheduling degrades to first-fit", "node", n.Name)
+			util.EmitNodeWarningEvent(&n, "PPUMigLayoutMissing",
+				"MIG resources exist but the ppu-mig-layout annotation is missing or unparsable; card-aware scheduling (binpack/spread/topology) degrades to first-fit",
+				10*time.Minute)
+		}
+	}
 	nodedevices := []*device.DeviceInfo{}
 	index := uint(0)
 	for _, entry := range entries {
@@ -581,11 +600,12 @@ func (dev *PPUDevices) Fit(devices []*device.DeviceUsage, request device.Contain
 	gpuPolicy := util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod)
 
 	var picked []fitCandidate
+	pickedScore := 0
 	branch := "default"
 	switch {
 	case hasCardInfo && util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyTopology):
 		branch = "topology"
-		picked = pickTopology(candidates, k.Nums, nodeInfo)
+		picked, pickedScore = pickTopology(candidates, k.Nums, nodeInfo)
 	case hasCardInfo && util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicySpread):
 		branch = "spread"
 		var ok bool
@@ -604,6 +624,15 @@ func (dev *PPUDevices) Fit(devices []*device.DeviceUsage, request device.Contain
 		picked = candidates[:k.Nums]
 	}
 	klog.InfoS("Fit dispatch", "pod", klog.KObj(pod), "branch", branch, "candidates", len(candidates), "hasCardInfo", hasCardInfo, "gpuPolicy", gpuPolicy, "nums", k.Nums, "cards", fitCandidateCards(candidates))
+
+	// pickTopology 的贪心降级在极端候选形态下可能凑不齐；与其少分配
+	// 设备记假账，不如整单失败重走。
+	if int64(len(picked)) < k.Nums {
+		reason[common.AllocatedCardsInsufficientRequest] = len(candidates)
+		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "picked", len(picked), "hint", "picked fewer instances than requested")
+		return false, tmpDevs, common.GenReason(reason, len(devices))
+	}
+	klog.InfoS("Fit picked", "pod", klog.KObj(pod), "branch", branch, "picked", fitCandidateCards(picked), "score", pickedScore, "hint", "topology score only: single=lowest total, multi=highest pair sum, -1=annotation missing")
 
 	for _, c := range picked {
 		cd := device.ContainerDevice{

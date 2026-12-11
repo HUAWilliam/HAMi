@@ -583,6 +583,19 @@ kubectl -n kube-system delete ds ack-ppu-device-plugin
 
 # 附录 A：MIG 切分运维（两种方式通用，810E 实测档位）
 
+> **推荐工具**：`scripts/ppu-mig-ctl.sh` 把本附录流程封装为
+> `drain → enable/disable → verify → restore` 四条命令（fd 硬检查、
+> 注解收敛等待、防忘记 uncordon）。示例：
+>
+> ```bash
+> ./ppu-mig-ctl.sh drain 0            # 停 exporter、卸官方插件、cordon、等 fd 释放
+> ./ppu-mig-ctl.sh enable 0 4g48gb,4g48gb   # ppu-smi -mig 1 + mig -cgi ... -C
+> ./ppu-mig-ctl.sh verify             # ppu-smi/节点注解/allocatable 三方核对
+> ./ppu-mig-ctl.sh restore            # uncordon + 恢复 exporter
+> ```
+>
+> 无脚本环境按下面手动步骤执行。
+
 **切分/取消切分前必须释放设备占用**（驱动要求独占），标准流程：
 
 ```bash
@@ -680,3 +693,31 @@ kubectl describe pod <pod> | tail -5
 
 810E 机型命中官方插件 MIG 枚举缺陷（MIG device 层 HGML API 缺失）。
 此机型请用**方式二**；MIG 不可用期间整卡调度不受影响。
+
+### C.7 调度可解释性与告警事件（v3.8 起）
+
+调度器对每次 PPU 分配打两行日志（`kubectl logs -n kube-system
+deploy/hami-scheduler -c vgpu-scheduler-extender`）：
+
+```text
+Fit dispatch  pod=... branch=spread  candidates=2 hasCardInfo=true gpuPolicy="spread" nums=1 cards=[...]
+Fit picked    pod=... branch=spread  picked=[...-1@0] score=0 hint="..."
+```
+
+- `branch`：topology / spread / binpack / default（无注解退化）；
+- `score`：仅 topology 分支有意义——单实例=被选实例与其他候选总分
+  （**越低越好**），多实例=组合两两总分（**越高越好**，同卡对=300）；
+  `-1`=注解缺失/损坏降级；其余分支恒 0。
+
+**Node Event 告警**（`kubectl describe node` 或 `kubectl get events
+--field-selector involvedObject.kind=Node`）：
+
+| Reason | 级别 | 含义 |
+|---|---|---|
+| `PPUMigLayoutMissing` | Warning | MIG 资源存在但布局注解缺失/损坏，卡亲和退化为 first-fit（10 分钟去重） |
+| `PPULayoutUpdated` | Normal | annotator 检测到布局变化并成功写入 |
+| `PPULayoutCollectFailed` | Warning | ppu-smi 采集失败，注解保留旧值 |
+| `PPULayoutPatchFailed` | Warning | 节点注解写入失败 |
+
+出现 `PPUMigLayoutMissing` 时按序排查：ppu-mig-device-plugin 运行
+状态 → `kubectl get node -o yaml` 注解 → `ppu-smi -L`。

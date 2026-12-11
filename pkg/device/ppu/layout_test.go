@@ -220,9 +220,9 @@ func Test_PickTopology(t *testing.T) {
 	nodeInfo := &device.NodeInfo{Node: layoutNode(twoByFourLayout())}
 
 	t.Run("single instance leaves the best-connected pair intact", func(t *testing.T) {
-		// Three whole cards: (0,1) join over ICN2, (0,2) over ICN1 and
-		// (1,2) across NUMA. A one-card request takes the SYS card so the
-		// ICN2 pair stays free for a future two-card request.
+		// Three whole cards: (0,1) join over ICN2, (0,2)/(1,2) over ICN1.
+		// A one-card request takes the SYS card so the ICN2 pair stays
+		// free for a future two-card request.
 		devices := []*device.DeviceUsage{}
 		for card := 0; card < 3; card++ {
 			devices = append(devices, &device.DeviceUsage{
@@ -234,16 +234,20 @@ func Test_PickTopology(t *testing.T) {
 				CustomInfo: map[string]any{CustomInfoCard: card},
 			})
 		}
-		picked := pickTopology(migCandidates(devices), 1, nodeInfo)
+		picked, score := pickTopology(migCandidates(devices), 1, nodeInfo)
 		assert.Equal(t, len(picked), 1)
 		assert.Equal(t, picked[0].card, 2)
+		// Card 2's total to the others: ICN1(100) + ICN1(100) = 200,
+		// below card 0/card 1's 300 (ICN2 + ICN1).
+		assert.Equal(t, score, 200)
 	})
 
 	t.Run("two instances prefer the same card", func(t *testing.T) {
-		picked := pickTopology(migCandidates(migUsages()), 2, nodeInfo)
+		picked, score := pickTopology(migCandidates(migUsages()), 2, nodeInfo)
 		assert.Equal(t, len(picked), 2)
 		// Same-card MIG instances (300) beat the ICN2 pair (200).
 		assert.Equal(t, picked[0].card, picked[1].card)
+		assert.Equal(t, score, 300)
 	})
 
 	t.Run("whole-card instances take the ICN2 pair", func(t *testing.T) {
@@ -258,8 +262,9 @@ func Test_PickTopology(t *testing.T) {
 				CustomInfo: map[string]any{CustomInfoCard: card},
 			})
 		}
-		picked := pickTopology(migCandidates(devices), 2, nodeInfo)
+		picked, score := pickTopology(migCandidates(devices), 2, nodeInfo)
 		assert.DeepEqual(t, []int{picked[0].card, picked[1].card}, []int{0, 1})
+		assert.Equal(t, score, 200)
 	})
 
 	t.Run("huge combinations degrade to greedy", func(t *testing.T) {
@@ -274,15 +279,21 @@ func Test_PickTopology(t *testing.T) {
 				CustomInfo: map[string]any{CustomInfoCard: i},
 			})
 		}
-		picked := pickTopology(migCandidates(devices), 8, &device.NodeInfo{Node: layoutNode(twoByFourLayout())})
+		picked, score := pickTopology(migCandidates(devices), 8, &device.NodeInfo{Node: layoutNode(twoByFourLayout())})
 		assert.Equal(t, len(picked), 8)
+		// Greedy picks cards 0-7; cards 4+ are unrecorded pairs (0). The
+		// recorded pairs 0-3 sum to 200+100+1+100+1+100 = 502.
+		assert.Equal(t, score, 502)
 	})
 
 	t.Run("missing annotation falls back to binpack", func(t *testing.T) {
 		devices := migUsages()
-		picked := pickTopology(migCandidates(devices), 2, &device.NodeInfo{Node: &corev1.Node{}})
+		picked, score := pickTopology(migCandidates(devices), 2, &device.NodeInfo{Node: &corev1.Node{}})
 		assert.Equal(t, len(picked), 2)
 		assert.Equal(t, picked[0].card, picked[1].card)
+		// -1 marks the annotation-missing fallback, distinct from a real
+		// zero-score combination.
+		assert.Equal(t, score, -1)
 	})
 }
 

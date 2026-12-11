@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"gotest.tools/v3/assert"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/Project-HAMi/HAMi/pkg/device/ppu"
 )
@@ -125,4 +130,43 @@ func Test_ResolveNodeName(t *testing.T) {
 	assert.Equal(t, resolveNodeName("explicit"), "explicit")
 	assert.Assert(t, strings.Contains(resolveNodeName(""), "") == true)
 	assert.Assert(t, resolveNodeName("") != "")
+}
+
+func Test_EmitEventThrottle(t *testing.T) {
+	ctx := context.Background()
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "node1",
+		UID:  "uid-node1",
+	}}
+	clientset := fake.NewSimpleClientset(node)
+	a := &Annotator{
+		enumerator:  nil,
+		nodeName:    "node1",
+		client:      clientset,
+		lastEventAt: map[string]time.Time{},
+	}
+
+	t.Run("same reason is throttled within the window", func(t *testing.T) {
+		a.emitEvent(ctx, corev1.EventTypeWarning, "ReasonA", "first")
+		a.emitEvent(ctx, corev1.EventTypeWarning, "ReasonA", "second")
+		events, err := clientset.CoreV1().Events(corev1.NamespaceDefault).List(ctx, metav1.ListOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, len(events.Items), 1)
+		assert.Equal(t, events.Items[0].Message, "first")
+	})
+
+	t.Run("different reasons are independent", func(t *testing.T) {
+		a.emitEvent(ctx, corev1.EventTypeWarning, "ReasonB", "other")
+		events, err := clientset.CoreV1().Events(corev1.NamespaceDefault).List(ctx, metav1.ListOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, len(events.Items), 2)
+	})
+
+	t.Run("expired window emits again", func(t *testing.T) {
+		a.lastEventAt["ReasonA"] = time.Now().Add(-2 * eventMinInterval)
+		a.emitEvent(ctx, corev1.EventTypeWarning, "ReasonA", "after window")
+		events, err := clientset.CoreV1().Events(corev1.NamespaceDefault).List(ctx, metav1.ListOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, len(events.Items), 3)
+	})
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -29,6 +30,9 @@ import (
 //
 // 数据源：ppu-smi -L（设备清单）、ppu-smi mig -lci（GI/CI 对齐）、
 // ppu-smi topo -m（PPU 互联矩阵 + NUMA 亲和）。
+//
+// 布局变化、采集/写入失败会发 Node Event（kubectl describe node 可见），
+// 同 reason 在 eventMinInterval 内只发一条，防止每 tick 刷事件。
 type Annotator struct {
 	enumerator *Enumerator
 	nodeName   string
@@ -36,7 +40,13 @@ type Annotator struct {
 
 	// lastFingerprint 上次成功写入的布局指纹（不含时间戳），用于变化检测。
 	lastFingerprint string
+
+	// lastEventAt 按 reason 记录上次事件时间，进程内节流。
+	lastEventAt map[string]time.Time
 }
+
+// eventMinInterval 限制同一 reason 的 Node Event 频率。
+const eventMinInterval = 10 * time.Minute
 
 // NewAnnotator 创建注解器。kubeconfig 为空时尝试 in-cluster 配置；
 // 两者都不可用时返回 nil（调用方按无注解运行，仅记录告警）。
@@ -61,7 +71,7 @@ func NewAnnotator(enumerator *Enumerator, nodeName, kubeconfig string) *Annotato
 		klog.Errorf("build kubernetes client: %v, layout annotation disabled", err)
 		return nil
 	}
-	return &Annotator{enumerator: enumerator, nodeName: nodeName, client: clientset}
+	return &Annotator{enumerator: enumerator, nodeName: nodeName, client: clientset, lastEventAt: map[string]time.Time{}}
 }
 
 // Run 周期采集并写入注解，直到 ctx 结束。采集失败保留上次注解。
@@ -83,6 +93,8 @@ func (a *Annotator) reconcile(ctx context.Context) {
 	anno, err := a.collect(ctx)
 	if err != nil {
 		klog.Errorf("collect layout: %v, keeping last annotation", err)
+		a.emitEvent(ctx, corev1.EventTypeWarning, "PPULayoutCollectFailed",
+			fmt.Sprintf("ppu-smi layout collection failed, keeping the last annotation: %v", err))
 		return
 	}
 	fingerprint := layoutFingerprint(anno)
@@ -106,10 +118,55 @@ func (a *Annotator) reconcile(ctx context.Context) {
 	}
 	if _, err := a.client.CoreV1().Nodes().Patch(ctx, a.nodeName, types.MergePatchType, data, metav1.PatchOptions{}); err != nil {
 		klog.Errorf("patch node %s layout annotation: %v", a.nodeName, err)
+		a.emitEvent(ctx, corev1.EventTypeWarning, "PPULayoutPatchFailed",
+			fmt.Sprintf("patching the ppu-mig-layout annotation failed: %v", err))
 		return
 	}
 	a.lastFingerprint = fingerprint
 	klog.Infof("layout annotation updated on node %s: %d device(s), %d pair(s)", a.nodeName, len(anno.Devices), len(anno.Topology.Pairs))
+	a.emitEvent(ctx, corev1.EventTypeNormal, "PPULayoutUpdated",
+		fmt.Sprintf("MIG layout annotation updated: %d device(s), %d topology pair(s)", len(anno.Devices), len(anno.Topology.Pairs)))
+}
+
+// emitEvent 发送 Node 事件；同 reason 在 eventMinInterval 内只发一条。
+// 获取 Node 失败（如 API 不可达）时静默返回，下个周期重试。
+func (a *Annotator) emitEvent(ctx context.Context, eventType, reason, message string) {
+	if a.client == nil {
+		return
+	}
+	if last, ok := a.lastEventAt[reason]; ok && time.Since(last) < eventMinInterval {
+		return
+	}
+	node, err := a.client.CoreV1().Nodes().Get(ctx, a.nodeName, metav1.GetOptions{})
+	if err != nil {
+		klog.Errorf("get node %s for event: %v", a.nodeName, err)
+		return
+	}
+	now := metav1.Now()
+	event := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("%s.%x", a.nodeName, now.UnixNano()),
+			Namespace: corev1.NamespaceDefault,
+		},
+		InvolvedObject: corev1.ObjectReference{
+			Kind:       "Node",
+			Name:       node.Name,
+			UID:        node.UID,
+			APIVersion: "v1",
+		},
+		Reason:         reason,
+		Message:        message,
+		Type:           eventType,
+		FirstTimestamp: now,
+		LastTimestamp:  now,
+		Count:          1,
+		Source:         corev1.EventSource{Component: "ppu-mig-device-plugin", Host: a.nodeName},
+	}
+	if _, err := a.client.CoreV1().Events(corev1.NamespaceDefault).Create(ctx, event, metav1.CreateOptions{}); err != nil {
+		klog.Errorf("create node event: %v", err)
+		return
+	}
+	a.lastEventAt[reason] = time.Now()
 }
 
 // collect 组装一次完整的布局注解。
