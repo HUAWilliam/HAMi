@@ -10,6 +10,7 @@
 #   ppu-mig-ctl.sh drain <卡号>...                    # 停 exporter、卸官方插件、cordon、等 fd 释放
 #   ppu-mig-ctl.sh enable <卡号> <GI档位,...>          # ppu-smi -mig 1 + mig -cgi <档位> -C
 #   ppu-mig-ctl.sh disable <卡号>...                  # ppu-smi -mig 0
+#   ppu-mig-ctl.sh recreate-mig <卡号> <gi-id>        # 单 GI 实例级重建（同卡邻居不动，排障用）
 #   ppu-mig-ctl.sh verify [--timeout 360]             # ppu-smi/注解/allocatable 三方核对
 #   ppu-mig-ctl.sh restore                            # uncordon、恢复 exporter、（方式一）重装官方插件
 #
@@ -188,6 +189,45 @@ except Exception:
 }
 
 # ---------------------------------------------------------------------------
+# recreate-mig：单 GI 实例级重建（排障用）——-dci → -dgi → -cgi 同档位
+# 同 placement 原位重建，同卡其他实例不动（实例级 API 实测见 DEPLOY.md
+# 附录 A.3）。适用：单实例僵死/fd 泄漏，不想整卡 disable 伤邻居。
+# 前置：先 drain（fd 必须释放），重建后跑 verify。
+cmd_recreate_mig() {
+  need_root
+  [ $# -eq 2 ] || usage
+  local card="$1" gi="$2"
+  local dev="/dev/alixpu_ppu${card}"
+  [ -e "$dev" ] && ! fuser "$dev" >/dev/null 2>&1 \
+    || fail "$dev is (still) held; run '$0 drain $card' first"
+
+  # ppu-smi 表格列间是空格对齐（列内无竖线，-F'|' 分列恒空，810E 实锤）。
+  # -lgi 数据行分词（行首"|"占$1）：$2=PPU $3="MIG" $4=profile $5=profileID $6=giID $7=placement
+  local info
+  info=$("$PPU_SMI" mig -lgi -i "$card" | awk -v c="$card" -v g="$gi" \
+    '$2==c && $6==g {print $4, $7}')
+  [ -n "$info" ] || fail "GI $gi not found on card $card (ppu-smi mig -lgi -i $card)"
+  local profile placement
+  profile=$(echo "$info" | awk '{print $1}')
+  placement=$(echo "$info" | awk '{print $2}' | cut -d: -f1)
+  log "card $card GI $gi: profile=$profile placement=$placement — destroying instances"
+
+  # -lci 数据行分词（行首"|"占$1）：$2=PPU $3=giID $4="MIG" $5=ciName $6=profileID $7=ciID $8=placement
+  local cis
+  cis=$("$PPU_SMI" mig -lci -i "$card" | awk -v c="$card" -v g="$gi" \
+    '$2==c && $3==g {print $7}')
+  local ci
+  for ci in $cis; do
+    "$PPU_SMI" mig -dci -i "$card" -gi "$gi" -ci "$ci"
+  done
+  "$PPU_SMI" mig -dgi -i "$card" -gi "$gi"
+  log "recreating GI $gi: profile=$profile placement=$placement"
+  "$PPU_SMI" mig -cgi "${profile}:${placement}" -C -i "$card"
+  "$PPU_SMI" -L
+  log "next: $0 verify   # 等刷新并三方核对"
+}
+
+# ---------------------------------------------------------------------------
 cmd_restore() {
   need_root
   kctl uncordon "$(node_name)" && log "node $(node_name) uncordoned" \
@@ -204,10 +244,11 @@ cmd_restore() {
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
 case "$cmd" in
-  drain)   cmd_drain "$@" ;;
-  enable)  cmd_enable "$@" ;;
-  disable) cmd_disable "$@" ;;
-  verify)  cmd_verify "$@" ;;
-  restore) cmd_restore "$@" ;;
+  drain)        cmd_drain "$@" ;;
+  enable)       cmd_enable "$@" ;;
+  disable)      cmd_disable "$@" ;;
+  verify)       cmd_verify "$@" ;;
+  recreate-mig) cmd_recreate_mig "$@" ;;
+  restore)      cmd_restore "$@" ;;
   *)       usage ;;
 esac

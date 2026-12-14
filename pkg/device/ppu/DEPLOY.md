@@ -735,12 +735,59 @@ exporter 重启），`state=success` 收尾。
    `state=success:shortage=8` 显式标注；
 4. 变更集最小化：扩容复用已有 MIG 卡（低卡号）、缩减回收高卡号、
    跨档位转换复用回收卡——同现状满足的卡不动（810E 实测：扩容只
-   `add4=[2,3]`，缩减只 `del4=[3,2]`，ppu0/ppu1 全程不动）。
+   `add4=[2,3]`，缩减只 `del4=[3,2]`，ppu0/ppu1 全程不动）；
+5. **占用驱逐**（810E 实测，2026-12-14）：变更集命中的卡若被 Pod
+   占用，执行顺序为 cordon（挡新 Pod）→ **evict**（识别占用 Pod →
+   `kubectl delete pod`）→ drain（等 fd 释放）→ disable/enable →
+   verify → restore。占用识别：读 Pod 注解
+   `hami.io/ppu-devices-to-allocate`（HAMi 分配的设备
+   `<uuid>,<type>,<mem>,<cores>;`），UUID `<node>-<spec>-<idx>` 的
+   idx 按布局注解 `bySpec[spec]` 声明序对齐到物理卡（与
+   `device.go` Fit 同一映射），即 HAMi 调度的 Pod 会被精确驱逐；
+   非 HAMi Pod（无注解）不在驱逐范围，其 fd 占用由 drain 的
+   fd 释放检查兜底（120s 超时后 fail，人工介入）。journal 留全
+   审计记录（`evicting pod <ns>/<name> on cards [...]`）。
 
 **边界**：不做 Pod 级实时响应（Pod Pending 不触发切分）——MIG 配置
 是容量规划决策，切分需 cordon + 驱逐，秒级响应无意义；上游应以队列
-画像驱动 config（planner `--current` + 需求统计），或按计划窗口人工
-改 config。
+   画像驱动 config（planner `--current` + 需求统计），或按计划窗口人工
+   改 config。
+
+## A.3 实例级 API：单 GI 排障重建（`recreate-mig`）
+
+> ppu-smi 支持 GI/CI 实例级增删（810E 实测，2026-12-14），
+> 语义与 `nvidia-smi` 两级模型同构。manager 变更集不使用实例级
+> （整卡粒度已最优），实例级仅作为排障命令：单实例僵死/fd 泄漏时
+> 不必整卡 disable 伤同卡邻居。
+
+**API 矩阵**（`ppu-smi mig ...`，均需 root）：
+
+| 命令 | 语义 | 备注 |
+|---|---|---|
+| `-lgi [-i 卡号]` | 列 GPU 实例（GI） | Name 带 `MIG ` 前缀；表格列间空格对齐，行首 `\|` 占 awk `$1` |
+| `-lci [-i 卡号]` | 列计算实例（CI） | 先删 CI 才能删 GI（两级删除） |
+| `-dci -i 卡 -gi g -ci c` | 删计算实例 | 实测：`Successfully destroyed compute instance ID 0` |
+| `-dgi -i 卡 -gi g` | 删 GPU 实例 | GI 仍有 CI 时报 `is in use, please destory related compute instances` |
+| `-cgi <档位>:<placement> -C -i 卡` | 指定位置创建 GI+CI | 如 `-cgi 4g48gb:0 -C -i 3`；`-C` 自动建 CI；不指定 placement 由驱动选 |
+| `-r -i 卡` | 重置整卡实例 | 销毁性，等价整卡重建 |
+
+**资源动态回收**：删 1 GI 后 allocatable 15s 内自动减 1
+（28u 6→5 实测），placement 重建后恢复——排障期间不影响其他卡调度。
+
+**排障命令**（`ppu-mig-ctl.sh recreate-mig <卡号> <gi-id>`）：
+
+```bash
+# 前置：fd 必须释放（命令会检查，被占则提示先 drain）
+./ppu-mig-ctl.sh drain 2                    # 如 Pod 仍持有设备
+./ppu-mig-ctl.sh recreate-mig 2 0           # 同档位原位重建 GI 0
+./ppu-mig-ctl.sh verify                     # 三方核对
+./ppu-mig-ctl.sh restore                    # uncordon + exporter
+```
+
+执行链：`-lgi`/`-lci` 解析档位与 placement → `-dci` 循环删 CI →
+`-dgi` 删 GI → `-cgi <档位>:<placement> -C` 原位重建。同卡其他
+GI 不动（810E 实测：`recreate-mig 2 0` 后 GI 4 邻居原样，GI 0
+新 UUID `MIG-e6826af7-...`）。
 
 # 附录 B：离线/受限环境准备
 

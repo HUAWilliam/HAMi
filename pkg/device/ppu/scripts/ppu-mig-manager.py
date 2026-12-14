@@ -36,7 +36,9 @@ reconcile 状态机（每个 interval）:
 
 import argparse
 import importlib.util
+import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -52,6 +54,7 @@ _spec.loader.exec_module(planner)
 CONFIG_KEY = 'alibabacloud.com/ppu-mig-config'
 STATE_KEY = 'alibabacloud.com/ppu-mig-state'
 APPLIED_KEY = 'alibabacloud.com/ppu-mig-applied-config'
+ALLOC_ANNO = 'hami.io/ppu-devices-to-allocate'
 CTL = os.path.join(BASE, 'ppu-mig-ctl.sh')
 CARDS = 16
 
@@ -100,10 +103,84 @@ def change_cards(add4, add8, del4, del8):
     return sorted(set(add4) | set(add8) | set(del4) | set(del8))
 
 
-def apply_changes(add4, add8, del4, del8):
-    cards = change_cards(add4, add8, del4, del8)
-    run_ctl('drain', *cards)
+def layout_card_order(node):
+    """布局注解 → {spec: [card per alloc idx]}（声明序，与 device.go
+    GetNodeDevices 的 CustomInfo 填充同一对齐：UUID <node>-<spec>-<idx>
+    的 idx 对应 bySpec[spec] 第 idx 项）。"""
+    raw = kubectl('get', 'node', node,
+                  '-o', 'jsonpath={.metadata.annotations.alibabacloud'
+                  '\\.com/ppu-mig-layout}', check=False).strip()
+    if not raw:
+        return {}
     try:
+        layout = json.loads(raw)
+    except ValueError:
+        return {}
+    order = {}
+    for d in layout.get('devices') or []:
+        if d.get('spec') and d.get('card') is not None:
+            order.setdefault(d['spec'], []).append(d['card'])
+    return order
+
+
+def parse_alloc_cards(alloc, order):
+    """解析 hami.io/ppu-devices-to-allocate → 该 Pod 占用的卡集合。
+
+    值格式（EncodePodSingleDevice）："<uuid>,<type>,<mem>,<cores>;"。
+    长 spec 先匹配避免 ppu-28u.* 被整卡分支截断；注解缺失/越界安全跳过
+    （与调度侧同语义：漂移实例不挂卡号）。
+    """
+    cards = set()
+    for m in re.finditer(r'(ppu-64u\.8g96gb|ppu-28u\.4g48gb|ppu)-(\d+),',
+                         alloc or ''):
+        spec, idx = m.group(1), int(m.group(2))
+        lst = order.get(spec) or []
+        if idx < len(lst):
+            cards.add(lst[idx])
+    return cards
+
+
+def pods_on_cards(node, cards):
+    """返回占用目标卡的 Pod：[(ns, name, alloc, hit_cards)]。"""
+    order = layout_card_order(node)
+    if not order:
+        return []
+    data = json.loads(kubectl('get', 'pods', '-A', '-o', 'json', check=False))
+    hits = []
+    for pod in data.get('items') or []:
+        meta = pod.get('metadata') or {}
+        alloc = (meta.get('annotations') or {}).get(ALLOC_ANNO)
+        if not alloc:
+            continue
+        hit = parse_alloc_cards(alloc, order) & set(cards)
+        if hit:
+            hits.append((meta.get('namespace'), meta.get('name'),
+                         alloc, sorted(hit)))
+    return hits
+
+
+def evict_pods(node, cards):
+    """驱逐占用目标卡的 Pod（NVIDIA MIG Manager 同款语义：重配置
+    节点的 GPU 工作负载预期被驱逐）。返回驱逐数。"""
+    hits = pods_on_cards(node, cards)
+    for ns, name, alloc, hit in hits:
+        log('evicting pod %s/%s on cards %s (devices: %s)'
+            % (ns, name, hit, alloc[:140]))
+        kubectl('delete', 'pod', '-n', ns, name, '--ignore-not-found',
+                timeout=180)
+    return len(hits)
+
+
+def apply_changes(node, add4, add8, del4, del8):
+    cards = change_cards(add4, add8, del4, del8)
+    # 先 cordon 挡新 Pod，再驱逐占用目标卡的业务 Pod，最后 drain
+    # （幂等：cordon 已做、停 exporter、fd 此时已释放）。
+    kubectl('cordon', node)
+    try:
+        evicted = evict_pods(node, cards)
+        if evicted:
+            log('evicted %d pod(s) holding target cards' % evicted)
+        run_ctl('drain', *cards)
         for c in del4 + del8:
             run_ctl('disable', c)
         for c in add4:
@@ -149,7 +226,7 @@ def reconcile(node, dry_run=False):
         log('!! demand shortage=%d, applying best-effort layout' % key[0])
     set_anno(node, STATE_KEY, 'applying')
     try:
-        apply_changes(add4, add8, del4, del8)
+        apply_changes(node, add4, add8, del4, del8)
         set_anno(node, APPLIED_KEY, config)
         set_anno(node, STATE_KEY,
                  'success' if key[0] == 0 else 'success:shortage=%d' % key[0])
@@ -210,6 +287,16 @@ def self_test():
     add4, add8, del4, del8 = planner.plan_changes(
         (16, 0, 0), {0, 1, 2, 3}, {5}, set(range(6, 16)) | {4})
     assert (add4, add8, del4, del8) == ([], [], [3, 2, 1, 0], [5]), (add4, add8, del4, del8)
+    order = {'ppu': [2, 3], 'ppu-28u.4g48gb': [0, 0, 1, 1]}
+    got = parse_alloc_cards(
+        'n-ppu-28u.4g48gb-2,ppu-28u.4g48gb,0,0:;', order)
+    assert got == {1}, got
+    got = parse_alloc_cards(
+        'n-ppu-1,ppu,0,0:;n-ppu-28u.4g48gb-3,ppu-28u.4g48gb,0,0:;', order)
+    assert got == {3, 1}, got
+    assert parse_alloc_cards('n-ppu-28u.4g48gb-9,ppu-28u.4g48gb,0,0:;', order) == set()
+    assert parse_alloc_cards('junk-without-ppu', order) == set()
+    assert parse_alloc_cards('', order) == set()
     print('self-test OK')
 
 
