@@ -789,6 +789,91 @@ exporter 重启），`state=success` 收尾。
 GI 不动（810E 实测：`recreate-mig 2 0` 后 GI 4 邻居原样，GI 0
 新 UUID `MIG-e6826af7-...`）。
 
+## A.4 多节点：DaemonSet 化 + ConfigMap 档位（v3.9.4，810E 实测 2026-12-14）
+
+> 多节点缺口收口（对标 NVIDIA MIG Manager 剩余差距）：
+> **DaemonSet 化**——K8s 原生部署/自愈/滚动，取代逐台 systemd；
+> **ConfigMap 档位**——集群级统一配置视图（NVIDIA ClusterPolicy
+> 形态），节点 label 选档，替代逐台 annotate。
+> 队列画像驱动（第 3 缺口）依赖 per-MIG 监控数据源，未实现。
+
+**架构**：容器仅作启动器——`nsenter --target 1` 全宿主执行
+manager（宿主 python3/kubectl/ppu-smi/systemctl/fuser 原样可用，
+**manager/ctl 代码零改动**）。鉴权不用 admin.conf（仅 master 有
+且 cluster-admin 过权）：ServiceAccount + 手动 Secret 长效 token
+（K8s 1.24+ 不过期；本环境 v1.28.15），RBAC 限权 nodes/pods/
+configmaps。
+
+**配置来源优先级**（`read_config`）：
+
+1. node annotation `alibabacloud.com/ppu-mig-config`（直接需求
+   串，调试/直配，语义同 §A.2）；
+2. node label `alibabacloud.com/ppu-mig-config-profile=<档位>` →
+   ConfigMap `kube-system/ppu-mig-config` 的 `data[<档位>]`
+   （label 值不含 `=,/`，绕开 K8s label 值约束）；档位缺失 →
+   显式 `error`（不静默）；
+3. 都无 → `disabled`。
+
+**部署**（master 跑一次，`scripts/ppu-mig-ds-deploy.sh`）：
+
+```bash
+# 前置：每台节点宿主 /root/ppu-test/ 已放 manager/planner/ctl 脚本；
+#       节点本地已有 DS 镜像（见下"镜像"）
+systemctl disable --now ppu-mig-manager   # 停 systemd，防双跑
+bash ppu-mig-ds-deploy.sh                 # SA/RBAC/Secret/DS + kubeconfig
+```
+
+**档位使用**（集群级统一管理）：
+
+```bash
+kubectl -n kube-system create cm ppu-mig-config \
+  --from-literal baseline='ppu=14,ppu-28u.4g48gb=4' \
+  --from-literal training='ppu=12,ppu-28u.4g48gb=8'
+kubectl label node <node> alibabacloud.com/ppu-mig-config-profile=training
+# 切档 = 改 label；删档位 = 删 label（key- 幂等）
+kubectl label node <node> alibabacloud.com/ppu-mig-config-profile=baseline
+kubectl label node <node> alibabacloud.com/ppu-mig-config-profile-
+```
+
+**镜像**（离线环境实测路径）：docker.io/aliyun library 仓库均不可
+达（`pull access denied`/`i/o timeout`），用节点本地镜像 +
+`imagePullPolicy: IfNotPresent`。810E 实测用本地
+`docker.io/library/hami-scheduler:ppu-test`（ubuntu:22.04 base，
+util-linux 完整版 nsenter）。镜像要求仅一条：带完整 `nsenter`
+（util-linux）。多节点分发：
+
+```bash
+ctr -n k8s.io images export hami-scheduler.tar \
+  docker.io/library/hami-scheduler:ppu-test
+scp hami-scheduler.tar <worker>: && ssh <worker> \
+  'ctr -n k8s.io images import hami-scheduler.tar'
+```
+
+**810E 实测记录**（单节点 1 副本 DS）：
+
+| 场景 | 结果 |
+|---|---|
+| DS 部署 + nsenter manager 启动 | pod Running，logs 正常 |
+| annotation 直配回归 | `applied config='ppu=12,...' (source=annotation)` ✓ |
+| label=training + cm 档位 | `source=profile:training` 读链通 ✓ |
+| label=baseline 切回 | `applied config='ppu=14,ppu-28u.4g48gb=4' (source=profile:baseline)`，converged 4==4==4 ✓ |
+| 清理（label/cm/DS 删除） | 基线 14/4，exporter active ✓ |
+
+**实锤与注意事项**：
+
+1. **downward API 用 `spec.nodeName`**（所在节点名）——
+   `metadata.name` 是 Pod 名（manager 会把 Pod 名当 node 查，
+   `reconcile: disabled` 空转）；
+2. **`kubectl annotate` 不支持 `--ignore-not-found`**——删除
+   annotation 必须 `key-`（幂等），带该 flag 的命令静默失败导致
+   annotation 残留（manager 优先级语义本身无误：残留 annotation
+   正确压制 label 档位）；
+3. **双跑冲突**：systemd 与 DS manager 同时 reconcile 同一 node
+   ——DS 上线前 `systemctl disable --now ppu-mig-manager`；
+4. 长效 token 文件 `/root/ppu-test/.ppu-mig-kubeconfig` 权限 600，
+   RBAC 仅 nodes(get/patch) + pods(get/list/delete) +
+   configmaps(get)。
+
 # 附录 B：离线/受限环境准备
 
 1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与

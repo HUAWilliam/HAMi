@@ -1,0 +1,115 @@
+# ppu-mig-ds.yaml — ppu-mig-manager 多节点部署（K8s 原生 DaemonSet 形态）
+#
+# 架构：busybox 容器仅作启动器，nsenter --target 1 全宿主执行
+# manager（宿主 python3/kubectl/ppu-smi/systemctl/fuser 原样可用，
+# manager/ctl 代码零改动）。鉴权不用 admin.conf（仅 master 有且是
+# cluster-admin，过权）：ServiceAccount + 手动 Secret 长效 token
+# （K8s 1.24+ 不过期），RBAC 限权到 nodes/pods/configmaps。
+#
+# 部署（master 跑一次）：bash ppu-mig-ds-deploy.sh
+# 前置：每台节点宿主 /root/ppu-test/ 已放 manager/ctl/planner 脚本
+#（多节点分发：scp ppu-mig-*.py ppu-mig-ctl.sh node:/root/ppu-test/）。
+#
+# 配置档位（集群级统一，替代逐台 annotate）：
+#   kubectl -n kube-system create cm ppu-mig-config \
+#     --from-literal baseline='ppu=14,ppu-28u.4g48gb=4' \
+#     --from-literal training='ppu=12,ppu-28u.4g48gb=8'
+#   kubectl label node <node> alibabacloud.com/ppu-mig-config-profile=training
+# 优先级：node annotation（直配/调试）> label+ConfigMap 档位 > 无。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ppu-mig-manager
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ppu-mig-manager
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "delete"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ppu-mig-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ppu-mig-manager
+subjects:
+- kind: ServiceAccount
+  name: ppu-mig-manager
+  namespace: kube-system
+---
+# 手动创建 Secret 生成长效 token（K8s 1.24+ ServiceAccount 不再
+# 自动发 Secret；手动 Secret 的 token 无过期时间，节点 kubeconfig
+# 写入一次长期有效）。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ppu-mig-manager-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: ppu-mig-manager
+type: kubernetes.io/service-account-token
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ppu-mig-manager
+  namespace: kube-system
+  labels:
+    app: ppu-mig-manager
+spec:
+  selector:
+    matchLabels:
+      app: ppu-mig-manager
+  template:
+    metadata:
+      labels:
+        app: ppu-mig-manager
+    spec:
+      serviceAccountName: ppu-mig-manager
+      hostPID: true
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: manager
+        # 容器仅作启动器：nsenter 宿主执行 manager（宿主 python3/
+        # kubectl/ppu-smi/systemctl/fuser 原样可用，代码零改动）。
+        # 镜像要求：任意带完整 nsenter（util-linux）的镜像。
+        # 810E 实测用本地 hami-scheduler 镜像（ubuntu:22.04 base，
+        # util-linux 完整版）；docker.io/aliyun library 仓库不可达
+        # （pull access denied），用 IfNotPresent 走节点本地镜像。
+        # 多节点分发：master 导出后逐台导入：
+        #   ctr -n k8s.io images export hami-scheduler.tar \
+        #     docker.io/library/hami-scheduler:ppu-test
+        #   scp hami-scheduler.tar <worker>: && \
+        #   ctr -n k8s.io images import hami-scheduler.tar
+        image: docker.io/library/hami-scheduler:ppu-test
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c"]
+        args:
+        - >-
+          nsenter --target 1 --mount --uts --ipc --net --pid --
+          env KUBECONFIG=/root/ppu-test/.ppu-mig-kubeconfig
+          /usr/bin/python3 /root/ppu-test/ppu-mig-manager.py
+          --interval 30 --node ${NODE_NAME}
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              # spec.nodeName = 所在节点名（metadata.name 是 Pod 名）
+              fieldPath: spec.nodeName
+        securityContext:
+          privileged: true
+      restartPolicy: Always

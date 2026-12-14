@@ -55,6 +55,9 @@ CONFIG_KEY = 'alibabacloud.com/ppu-mig-config'
 STATE_KEY = 'alibabacloud.com/ppu-mig-state'
 APPLIED_KEY = 'alibabacloud.com/ppu-mig-applied-config'
 ALLOC_ANNO = 'hami.io/ppu-devices-to-allocate'
+PROFILE_LABEL = 'alibabacloud.com/ppu-mig-config-profile'
+CONFIGMAP_NS = 'kube-system'
+CONFIGMAP_NAME = 'ppu-mig-config'
 CTL = os.path.join(BASE, 'ppu-mig-ctl.sh')
 CARDS = 16
 
@@ -74,6 +77,38 @@ def get_anno(node, key):
     jp = '{.metadata.annotations.' + key.replace('.', '\\.') + '}'
     out = kubectl('get', 'node', node, '-o', 'jsonpath=' + jp, check=False).strip()
     return out if out else None
+
+
+def get_label(node, key):
+    jp = '{.metadata.labels.' + key.replace('.', '\\.') + '}'
+    out = kubectl('get', 'node', node, '-o', 'jsonpath=' + jp, check=False).strip()
+    return out if out else None
+
+
+def read_config(node):
+    """配置来源（优先级）：node annotation（直接需求串，调试/直配）
+    > node label + ConfigMap 档位（多节点集群级统一管理）> None。
+
+    label 打了但 ConfigMap/档位缺失 → 显式 RuntimeError（写入
+    state=error），不能静默 disabled——打了 label 没效果是最坏情况。
+    返回 (需求串 or None, 来源描述 or None)。
+    """
+    anno = get_anno(node, CONFIG_KEY)
+    if anno:
+        return anno, 'annotation'
+    profile = get_label(node, PROFILE_LABEL)
+    if not profile:
+        return None, None
+    out = kubectl('-n', CONFIGMAP_NS, 'get', 'cm', CONFIGMAP_NAME,
+                  '-o', 'json', check=False).strip()
+    try:
+        data = (json.loads(out).get('data') or {}) if out else {}
+    except ValueError:
+        data = {}
+    if profile not in data:
+        raise RuntimeError('profile %r not found in ConfigMap %s/%s'
+                           % (profile, CONFIGMAP_NS, CONFIGMAP_NAME))
+    return data[profile], 'profile:%s' % profile
 
 
 def set_anno(node, key, value):
@@ -193,7 +228,11 @@ def apply_changes(node, add4, add8, del4, del8):
 
 
 def reconcile(node, dry_run=False):
-    config = get_anno(node, CONFIG_KEY)
+    try:
+        config, source = read_config(node)
+    except RuntimeError as e:
+        set_anno(node, STATE_KEY, 'error:%s' % str(e)[:140])
+        return 'failed:%s' % e
     state = get_anno(node, STATE_KEY)
     if not config or config == 'disabled':
         if state not in (None, 'disabled'):
@@ -212,7 +251,8 @@ def reconcile(node, dry_run=False):
     plan, key = planner.solve(demand, CARDS)
     _, m4, m8, whole = planner.read_current(node)
     add4, add8, del4, del8 = planner.plan_changes(plan, m4, m8, whole)
-    log('config=%r plan=%s shortage=%d waste=%d' % (config, plan, key[0], key[1]))
+    log('config=%r source=%s plan=%s shortage=%d waste=%d'
+        % (config, source, plan, key[0], key[1]))
     log('current: m4=%s m8=%s whole=%s' % (sorted(m4), sorted(m8), sorted(whole)))
     if not (add4 or add8 or del4 or del8):
         set_anno(node, APPLIED_KEY, config)
@@ -230,7 +270,7 @@ def reconcile(node, dry_run=False):
         set_anno(node, APPLIED_KEY, config)
         set_anno(node, STATE_KEY,
                  'success' if key[0] == 0 else 'success:shortage=%d' % key[0])
-        log('applied config=%r' % config)
+        log('applied config=%r (source=%s)' % (config, source))
         return 'applied'
     except Exception as e:
         msg = str(e).replace('\n', ' ')[:160]
@@ -297,6 +337,11 @@ def self_test():
     assert parse_alloc_cards('n-ppu-28u.4g48gb-9,ppu-28u.4g48gb,0,0:;', order) == set()
     assert parse_alloc_cards('junk-without-ppu', order) == set()
     assert parse_alloc_cards('', order) == set()
+    # 配置来源优先级：annotation 直配 > label+ConfigMap 档位 > 无
+    assert PROFILE_LABEL == 'alibabacloud.com/ppu-mig-config-profile'
+    assert CONFIGMAP_NAME == 'ppu-mig-config'
+    jp = '{.metadata.labels.' + PROFILE_LABEL.replace('.', '\\.') + '}'
+    assert jp == '{.metadata.labels.alibabacloud\\.com/ppu-mig-config-profile}'
     print('self-test OK')
 
 
