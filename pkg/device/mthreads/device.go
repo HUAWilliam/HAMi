@@ -170,7 +170,7 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 			return false
 		}
 		for _, n := range names {
-			if _, ok := rl[corev1.ResourceName(n)]; ok {
+			if quantity, ok := rl[corev1.ResourceName(n)]; ok && quantity.Sign() > 0 {
 				return true
 			}
 		}
@@ -183,6 +183,15 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		return true, fmt.Errorf("cannot mix %s (whole card, delivered outside HAMi) with %s/%s/%s (sGPU slices) in the same container",
 			MthreadsWholeGPUResource, MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores)
 	}
+	if hasWhole {
+		for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+			for _, name := range []string{MthreadsResourceCount, MthreadsResourceMemory, MthreadsResourceCores} {
+				if quantity, exists := list[corev1.ResourceName(name)]; exists && quantity.Sign() == 0 {
+					delete(list, corev1.ResourceName(name))
+				}
+			}
+		}
+	}
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceCount)]
 	if !ok {
 		count, ok = ctr.Resources.Requests[corev1.ResourceName(MthreadsResourceCount)]
@@ -191,15 +200,33 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", MthreadsResourceCount)
 		}
+		// Kubelet checks device health even for a zero-valued limit.
+		for _, list := range []corev1.ResourceList{ctr.Resources.Limits, ctr.Resources.Requests} {
+			if quantity, exists := list[corev1.ResourceName(MthreadsWholeGPUResource)]; exists && quantity.Sign() == 0 {
+				delete(list, corev1.ResourceName(MthreadsWholeGPUResource))
+			}
+		}
 		if ctr.Resources.Limits == nil {
 			ctr.Resources.Limits = corev1.ResourceList{}
+		}
+		// An extended resource needs equal requests and limits, and the API
+		// server's defaulting does not overwrite a request that the pod
+		// already carries, so keep an existing core request in sync with the
+		// rewritten limit.
+		setCores := func(value int64) {
+			coreName := corev1.ResourceName(MthreadsResourceCores)
+			cores := *resource.NewQuantity(value, resource.DecimalSI)
+			ctr.Resources.Limits[coreName] = cores
+			if _, exists := ctr.Resources.Requests[coreName]; exists {
+				ctr.Resources.Requests[coreName] = cores
+			}
 		}
 		if count.Value() > 1 {
 			// Pin every requested slice to a full card's cores, but leave memory
 			// unset so the scheduler derives it from the selected node's real
 			// per-card capacity. Injecting a fixed unit count here would be
 			// wrong on a node whose card differs from the configured default.
-			ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceCores)] = *resource.NewQuantity(count.Value()*coresPerMthreadsGPU, resource.DecimalSI)
+			setCores(count.Value() * coresPerMthreadsGPU)
 			if p.Annotations == nil {
 				p.Annotations = make(map[string]string)
 			}
@@ -208,7 +235,7 @@ func (dev *MthreadsDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 		}
 		mem, memok := ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceMemory)]
 		if !memok {
-			ctr.Resources.Limits[corev1.ResourceName(MthreadsResourceCores)] = *resource.NewQuantity(count.Value()*coresPerMthreadsGPU, resource.DecimalSI)
+			setCores(count.Value() * coresPerMthreadsGPU)
 		} else {
 			memnum, _ := mem.AsInt64()
 			found := slices.Contains(legalMemoryslices, memnum)

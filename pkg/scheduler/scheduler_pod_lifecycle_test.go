@@ -128,6 +128,59 @@ func Test_onUpdatePod_TerminatingPodMissingFromCache(t *testing.T) {
 	assert.Equal(t, replayQuotaUsage(s, pod.Namespace, "hami.io/gpucores"), int64(100))
 }
 
+func TestTerminatingPodScopeChangeUpdatesQuota(t *testing.T) {
+	initReplayDevices(t)
+	for _, event := range []string{"add", "update"} {
+		t.Run(event, func(t *testing.T) {
+			s := NewScheduler()
+			pod := newTerminatingAllocatedPod("scope-change-"+event, "scope-change", "scope-change-"+event)
+			pod.DeletionTimestamp = nil
+			pod.Spec.NodeName = "node1"
+			pod.Spec.Containers = []corev1.Container{{Name: "worker", Image: "example"}}
+			quota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "deadline-quota", Namespace: pod.Namespace},
+				Spec: corev1.ResourceQuotaSpec{
+					Hard:   corev1.ResourceList{"limits.hami.io/gpumem": resource.MustParse("20000")},
+					Scopes: []corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeTerminating},
+				},
+			}
+			s.quotaManager.AddQuota(quota)
+			t.Cleanup(func() { s.onDelPod(pod); s.quotaManager.DelQuota(quota) })
+			s.onAddPod(pod)
+			// The API server marks the bound pod for graceful deletion first.
+			deleting := pod.DeepCopy()
+			deadline := metav1.NewTime(time.Now().Add(time.Hour))
+			deleting.DeletionTimestamp = &deadline
+			deleting.DeletionGracePeriodSeconds = new(int64(3600))
+			s.onUpdatePod(pod, deleting)
+
+			// A later Pod update may set a previously unset active deadline.
+			updated := deleting.DeepCopy()
+			updated.Spec.ActiveDeadlineSeconds = new(int64(60))
+			if event == "add" {
+				s.onAddPod(updated)
+				s.onAddPod(updated)
+			} else {
+				s.onUpdatePod(deleting, updated)
+				s.onUpdatePod(updated, updated)
+			}
+			candidate := updated.DeepCopy()
+			candidate.UID = "candidate"
+			candidate.Name = "candidate"
+			candidate.DeletionTimestamp = nil
+			candidate.DeletionGracePeriodSeconds = nil
+			candidate.Spec.NodeName = ""
+			assert.Equal(t, s.quotaManager.FitQuotaForPod(candidate, 1, 0, nvidia.NvidiaGPUDevice), false,
+				"the deleting pod still consumes the deadline-scoped quota")
+			assert.Equal(t, s.quotaManager.FitQuotaForPod(candidate, 0, 0, nvidia.NvidiaGPUDevice), true,
+				"repeated events must not double-count the pod")
+			s.onDelPod(updated)
+			assert.Equal(t, s.quotaManager.FitQuotaForPod(candidate, 20000, 0, nvidia.NvidiaGPUDevice), true,
+				"deletion releases the scoped quota")
+		})
+	}
+}
+
 // An informer delete notification is only an identity signal. The final Pod
 // object may no longer carry the scheduler annotations that were present when
 // its allocation was cached, so cleanup must use the UID-keyed PodManager
@@ -521,6 +574,20 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 			want: map[string]usage{"GPU0": {20000, 60, 1}},
 		},
 		{
+			// Annotations written before v2.9.0 have no init container slots.
+			name: "legacy layout after completed init", init: []corev1.Container{{Name: "init"}},
+			statuses: []corev1.ContainerStatus{succeeded("init")},
+			rows:     device.PodSingleDevice{allocation("GPU0", 4000, 10)},
+			want:     map[string]usage{"GPU0": {4000, 10, 1}}, released: true,
+		},
+		{
+			name:     "legacy layout with sidecar after completed init",
+			init:     []corev1.Container{{Name: "sidecar", RestartPolicy: &always}, {Name: "init"}},
+			statuses: []corev1.ContainerStatus{succeeded("init")},
+			rows:     device.PodSingleDevice{allocation("GPU0", 4000, 10)},
+			want:     map[string]usage{"GPU0": {4000, 10, 1}}, released: true,
+		},
+		{
 			name: "init failed", init: []corev1.Container{{Name: "init"}},
 			statuses: []corev1.ContainerStatus{{Name: "init", State: corev1.ContainerState{
 				Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
@@ -613,7 +680,7 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 					}
 					require.Equal(t, wantMemory, replayQuotaUsage(s, pod.Namespace, "hami.io/gpumem"))
 					require.Equal(t, wantCores, replayQuotaUsage(s, pod.Namespace, "hami.io/gpucores"))
-					if fit := s.quotaManager.FitQuota(pod.Namespace, 10000, 0, nvidia.NvidiaGPUDevice); fit != (wantMemory+10000 <= 25000) {
+					if fit := s.quotaManager.FitQuotaForPod(pod, 10000, 0, nvidia.NvidiaGPUDevice); fit != (wantMemory+10000 <= 25000) {
 						t.Errorf("quota fit = %t with restored usage %d", fit, wantMemory)
 					}
 				}

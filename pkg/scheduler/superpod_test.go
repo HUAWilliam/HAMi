@@ -535,6 +535,27 @@ func TestCountFittingPods(t *testing.T) {
 		assert.Equal(t, int64(3), count(t, node, pod))
 	})
 
+	t.Run("percentage memory fits at the same MB boundary as NVIDIA Fit", func(t *testing.T) {
+		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 1)
+		gpu := node.Devices.DeviceLists[0].Device
+		gpu.Totalmem = 8192
+		gpu.Usedmem = 8192 - 2703 // 33% of 8192 MB is charged as 2703 MB.
+		pod := makeGPUPod("pod", "superpod-percent-rounding", "", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		delete(limits, "hami.io/gpumem")
+		limits["hami.io/gpumem-percentage"] = resource.MustParse("33")
+
+		requests, err := device.Resourcereqs(pod)
+		assert.NilError(t, err)
+		backend := device.GetDevices()[nvidia.NvidiaGPUDevice]
+		fit, _, reason := backend.Fit([]*device.DeviceUsage{gpu}, requests[0][nvidia.NvidiaGPUDevice], pod, node.NodeInfo, nil)
+		assert.Assert(t, fit, "%s", reason)
+		assert.Equal(t, int64(1), count(t, node, pod))
+
+		gpu.Usedmem++
+		assert.Equal(t, int64(0), count(t, node, pod))
+	})
+
 	t.Run("caps device capacity by host resource limit", func(t *testing.T) {
 		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 0)
 		pod := makeGPUPod("pod", "default", "task-1", 1)
@@ -585,6 +606,56 @@ func TestHostResourceFitLimits(t *testing.T) {
 
 	assert.NilError(t, err)
 	assert.Equal(t, int64(3), limits["n1"])
+}
+
+func TestHostResourceFitLimitsPodLifecycle(t *testing.T) {
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name        string
+		phase       corev1.PodPhase
+		terminating bool
+		bound       bool
+		cached      bool
+		cacheOnly   bool
+		memoryOnly  bool
+		want        int64
+	}{
+		{name: "bound running", phase: corev1.PodRunning, bound: true, want: 2},
+		{name: "bound terminating", phase: corev1.PodRunning, terminating: true, bound: true, want: 2},
+		{name: "bound terminating memory", phase: corev1.PodRunning, terminating: true, bound: true, memoryOnly: true, want: 2},
+		{name: "bound terminating in both caches", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, want: 2},
+		{name: "bound terminating cache only", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, cacheOnly: true, want: 2},
+		{name: "unbound active reservation", phase: corev1.PodPending, cached: true, want: 2},
+		{name: "unbound terminating reservation", phase: corev1.PodPending, terminating: true, cached: true, want: 4},
+		{name: "terminal pod", phase: corev1.PodSucceeded, bound: true, cached: true, want: 4},
+		{name: "failed pod", phase: corev1.PodFailed, bound: true, cached: true, want: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: "default"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}}}}}}
+			existing := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: "default", UID: "existing"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("2Gi")}}}}}, Status: corev1.PodStatus{Phase: tc.phase}}
+			if tc.memoryOnly {
+				existing.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("0")
+			}
+			if tc.terminating {
+				existing.DeletionTimestamp = &now
+			}
+			if tc.bound {
+				existing.Spec.NodeName = "n1"
+			}
+			node := makeNodeWithLabels("n1", nil)
+			node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("4Gi")}
+			s := &Scheduler{podLister: newTestPodLister(t), podManager: device.NewPodManager()}
+			if !tc.cacheOnly {
+				s.podLister = newTestPodLister(t, existing)
+			}
+			if tc.cached {
+				s.podManager.AddPod(existing, "n1", nil)
+			}
+			limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+			assert.NilError(t, err)
+			assert.Equal(t, tc.want, limits["n1"])
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

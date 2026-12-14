@@ -108,6 +108,8 @@ scheduler:
   # -- Let the admission webhook replace `default-scheduler` with `schedulerName` on Pods that request devices. Kubernetes fills in
   # `default-scheduler` for Pods that name no scheduler, so when false the webhook leaves every Pod that does not already name `schedulerName` unchanged.
   forceOverwriteDefaultScheduler: true
+  # -- Priority class for scheduler Pods. Set to an empty string on clusters that restrict system priority classes.
+  priorityClassName: system-node-critical
   # -- Add liveness probes to the scheduler containers.
   livenessProbe: false
   # -- Enable leader election for the scheduler extender and kube-scheduler. Required for `replicas` above 1; it also adds a readiness probe,
@@ -150,6 +152,13 @@ scheduler:
     extraArgs:
       - --policy-config-file=/config/config.json
       - -v=4
+  preemption:
+    # -- Let a pending Pod that requests HAMi devices preempt lower-priority Pods that hold them. The chart adds `preemptVerb: preempt` to the HAMi
+    # extender in the chart-generated KubeSchedulerConfiguration. Requires kube-scheduler 1.38 or later: the chart fails when the version in
+    # `scheduler.kubeScheduler.image.tag`, or the cluster version when the tag is empty, is older. With a tag that does not start with a version,
+    # such as `latest`, the chart checks only the cluster version and cannot verify the image, so make sure the image is 1.38 or later. Used only
+    # when `scheduler.kubeScheduler.enabled` is true; with your own kube-scheduler, add the verb to its extender configuration.
+    enabled: false
   extender:
     image:
       # -- Registry of the scheduler extender image. `global.imageRegistry` overrides it.
@@ -641,6 +650,8 @@ devices:
     defaultMemory: 0
     # -- Default core percentage per requested GPU. Used when no core request is specified; 0 uses all cores. Values are clamped to 0-100.
     defaultCores: 0
+    # -- A container that requests memory but no cores gets no CUs of its own: the device plugin sets no `HSA_CU_MASK`, so it runs on every CU of its GPU next to the other pods there. Containers that request cores keep their own CUs. Takes precedence over `defaultCores`.
+    computeSharing: false
     # -- Resource names managed by the scheduler extender. Include `resourceCountName`, `resourceMemoryName`, and `resourceCoreName`; they are not added automatically.
     # `resourceMemoryPercentageName` is added automatically.
     customresources:
@@ -744,6 +755,13 @@ devices:
       - alibabacloud.com/ppu-64u.4g48gb
       - alibabacloud.com/ppu-28u.4g48gb
       - alibabacloud.com/ppu-64u.8g96gb
+  googletpu:
+    # -- Resource name for Google TPU chip counts on GKE. A container must request every chip of its node; only on TPU7x can the containers of a Pod divide them. TPU nodes must match `scheduler.nodeLabelSelector` if it is set. Must match the resource GKE advertises and Pod resources.
+    resourceCountName: "google.com/tpu"
+    # -- Add Google TPU resource names to the bundled kube-scheduler's extender configuration. kube-scheduler keeps its own capacity check for them, so it also counts the chips of Pods that another scheduler placed. Setting `false` also drops the device configuration, so the webhook leaves TPU Pods alone. GKE advertises the resource on TPU nodes; no HAMi device plugin is needed.
+    enabled: true
+    # devices.googletpu.customresources -- Additional resource-name strings managed by the scheduler extender when `devices.googletpu.enabled` is true. Standard names are added automatically from the resource fields.
+    customresources: []
   # Most devices.nvidia values are written to the generated device-config.yaml that
   # the scheduler and the device plugin read. When device-config.content is set, it
   # replaces that file and those values no longer reach either component.
@@ -887,7 +905,7 @@ devices:
     # Delivery then waits until nvidia-smi reaches the Pod's lupine server.
     # Match the server version and workload ABI; an empty string disables delivery.
     # `global.imageSource=cn` prefixes the upstream Lupine client reference with `m.daocloud.io/`; other repositories are unchanged.
-    clientImage: "ghcr.io/lupinemachines/lupine-client:cuda-13.3.1-ubuntu24.04@sha256:fe0e8c283fe29b0c8bfb4bbe2a81fac4fabd3a477fe694f31b5a97a996fb028e"
+    clientImage: "ghcr.io/lupinemachines/lupine-client:v2.3.1-cuda-13.3.1-ubuntu24.04@sha256:46359c52892f3c82bcf1795fbd652279ccbec01559b1a6734910aadff99f355d"
     # -- Image for a relay Pod on each lupine server node, so users can port-forward to the relay.
     # The relay forwards to the node's own port, where a server managed outside the chart must
     # listen. Requires `sh` and `socat`; global image overrides do not apply. Empty disables
@@ -919,7 +937,7 @@ devices:
         # -- Repository of the lupine server container image.
         repository: "lupinemachines/lupine-server"
         # -- Tag and digest of the lupine server container image; does not inherit `global.imageTag`.
-        tag: "cuda-13.3.1-ubuntu24.04@sha256:79f023523ed0ea8704b6e3634c5831ed2d4210a0a8c7ed700a3bcdbbf7c9e1a3"
+        tag: "v2.3.1-cuda-13.3.1-ubuntu24.04@sha256:ae875ad9b435c8fa9cf29e7c5f1cbc2013f88fab0a9f5822d8e76e6ffb1d0c3e"
         # -- Pull policy of the lupine server container image: `Always`, `IfNotPresent`, or `Never`.
         pullPolicy: IfNotPresent
         # -- Names of existing image pull Secrets for the lupine server Pods, added after
@@ -1139,7 +1157,7 @@ devices:
     # -- Positive integer virtual-device slots per physical Ascend NPU in hami-core and ENPU modes. Requires an ascend-device-plugin version supporting vnpus.deviceSplitCount (introduced in [#144](https://github.com/Project-HAMi/ascend-device-plugin/pull/144)). A positive node vDeviceCount takes precedence; ENPU is capped at 100. Template mode keeps its template calculation.
     deviceSplitCount: 10
     # -- Default ENPU policy: `fixed-share`, `elastic`, or `best-effort`; numeric string aliases `"1"`, `"2"`, and `"3"` are accepted.
-    # Empty uses `elastic`. A Pod's `huawei.com/enpu-policy` overrides this value; invalid policies are rejected for ENPU workloads.
+    # Empty uses `elastic`. A Pod's `huawei.com/enpu-policy` overrides this value. Helm rejects invalid values during rendering.
     enpuPolicy: elastic
     # -- Enable Ascend support in the HAMi scheduler and add `devices.ascend.customresources` to the bundled kube-scheduler's extender configuration.
     # Install the Ascend device plugin separately; this chart does not deploy it.

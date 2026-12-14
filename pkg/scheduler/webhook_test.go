@@ -42,6 +42,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
+	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -2066,6 +2067,54 @@ func TestRemoteGPUInvalidServerSelectorDeniedAtAdmission(t *testing.T) {
 	}
 }
 
+// A device request that a backend rejects is a mistake in the pod spec, so it
+// must be denied with 403 like the webhook's other checks. A 500 tells the
+// client that the API server failed.
+func TestInvalidDeviceRequestDeniedAtAdmission(t *testing.T) {
+	previousDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	device.DevicesMap = map[string]device.Devices{
+		nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{
+			ResourceCountName:  "hami.io/gpu",
+			ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName:   "hami.io/gpucores",
+			DefaultGPUNum:      1,
+		}),
+	}
+
+	invalid := corev1.Container{
+		Name: "invalid",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu":      resource.MustParse("1"),
+			"hami.io/gpucores": resource.MustParse("150"),
+		}},
+	}
+	tests := map[string]corev1.PodSpec{
+		"container": {Containers: []corev1.Container{invalid}},
+		"init container": {
+			InitContainers: []corev1.Container{invalid},
+			Containers:     []corev1.Container{{Name: "main"}},
+		},
+	}
+	for name, spec := range tests {
+		t.Run(name, func(t *testing.T) {
+			resp := admitPod(t, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid-cores", Namespace: "default"},
+				Spec:       spec,
+			})
+			if resp.Allowed {
+				t.Fatal("pod requesting 150 GPU cores was admitted")
+			}
+			if resp.Result.Code != http.StatusForbidden {
+				t.Errorf("invalid device request returned status %d, want %d", resp.Result.Code, http.StatusForbidden)
+			}
+			if !strings.Contains(resp.Result.Message, "hami.io/gpucores") {
+				t.Errorf("denial %q does not name the invalid resource", resp.Result.Message)
+			}
+		})
+	}
+}
+
 func TestRemoteGPUServerSelectorUpdateValidation(t *testing.T) {
 	resourceName := initRemoteGPUWebhookDevice(t)
 
@@ -2252,5 +2301,76 @@ func TestUnrelatedAnnotationsStillAdmitted(t *testing.T) {
 	}))
 	if !resp.Allowed {
 		t.Fatalf("a pod with unrelated annotations was denied: %v", resp.Result)
+	}
+}
+
+func TestMthreadsAdmissionReturnsZeroWholeCardRemoval(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = oldCount, oldMemory, oldCores
+	})
+	mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = "mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"
+	device.DevicesMap = map[string]device.Devices{mthreads.MthreadsGPUDevice: &mthreads.MthreadsDevices{}}
+	limits := corev1.ResourceList{
+		"mthreads.com/gpu":         resource.MustParse("0"),
+		"mthreads.com/vgpu":        resource.MustParse("1"),
+		"mthreads.com/sgpu-memory": resource.MustParse("32"),
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mthreads-zero", Namespace: "mthreads-webhook-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits.DeepCopy()}}}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("valid slice request was denied: %v", resp.Result)
+	}
+	patched := admitted(t, pod, resp)
+	resources := patched.Spec.Containers[0].Resources
+	if _, ok := resources.Limits["mthreads.com/gpu"]; ok {
+		t.Error("webhook patch retained zero whole-card limit")
+	}
+	if _, ok := resources.Requests["mthreads.com/gpu"]; ok {
+		t.Error("webhook patch retained zero whole-card request")
+	}
+	if q := resources.Limits["mthreads.com/vgpu"]; q.Value() != 1 {
+		t.Errorf("webhook patch changed slice count: %v", q.String())
+	}
+}
+
+func TestMthreadsAdmissionReturnsZeroSliceRemoval(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = oldCount, oldMemory, oldCores
+	})
+	mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = "mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"
+	device.DevicesMap = map[string]device.Devices{mthreads.MthreadsGPUDevice: &mthreads.MthreadsDevices{}}
+	limits := corev1.ResourceList{
+		"mthreads.com/gpu":         resource.MustParse("1"),
+		"mthreads.com/vgpu":        resource.MustParse("0"),
+		"mthreads.com/sgpu-memory": resource.MustParse("0"),
+		"mthreads.com/sgpu-core":   resource.MustParse("0"),
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mthreads-whole", Namespace: "mthreads-webhook-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits.DeepCopy()}}}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("whole-card request was denied: %v", resp.Result)
+	}
+	resources := admitted(t, pod, resp).Spec.Containers[0].Resources
+	for _, list := range []corev1.ResourceList{resources.Limits, resources.Requests} {
+		for _, name := range []corev1.ResourceName{"mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"} {
+			if _, ok := list[name]; ok {
+				t.Errorf("webhook patch retained zero slice resource %s", name)
+			}
+		}
+		if q := list["mthreads.com/gpu"]; q.Value() != 1 {
+			t.Errorf("webhook patch changed whole-card count: %v", q.String())
+		}
 	}
 }
