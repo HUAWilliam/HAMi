@@ -889,6 +889,69 @@ scp hami-scheduler.tar <worker>: && ssh <worker> \
    RBAC 仅 nodes(get/patch) + pods(get/list/delete) +
    configmaps(get)。
 
+## A.5 监控：`ppu-smi-exporter.py`（810E 实测 2026-12-14）
+
+> 官方 `ack-ppu-exporter`（v2.0.0，镜像
+> `gpu-prometheus-exporter-ppu:ppu-v4.5.3-...`，面向 M890P）在
+> 810E **不可用**：需要 PPU DCGM 4.x（`libdcgm.so.4`），810E 出厂
+> 为 datacenter-gpu-manager 3.0.25（`.so.3`），镜像自带 3.0.41 shim
+> 无效（exporter 在 dlopen 前置失败，LD_DEBUG 实锤 dlopen 未发生）。
+> 除非厂商提供 PPU gpu-manager 4.8.2+，否则用本节自制 exporter。
+
+`scripts/ppu-smi-exporter.py`：python3 标准库零依赖（810E 系统
+python3.6 兼容），轮询 ppu-smi v1.22，Prometheus 文本格式，
+`:9402/metrics`（TTL 缓存 15s，对齐 ARMS 默认采集间隔）。
+
+**指标面**（实测 16 卡 = 103 条）：
+
+| 指标 | 语义 | 810E 实测 |
+|---|---|---|
+| `ppu_up` | 采集健康 | 1 |
+| `ppu_card_count` | 挂卡数 | 16 |
+| `ppu_driver_info{driver,hggc,sdk}` | 版本三元组 | 2.1.1-rbd / 13.0 / 2.0.0 |
+| `ppu_card_info{index,uuid,name,mig_mode}` | 卡信息 + MIG 开关 | 0/1 为 mig_mode=1 |
+| `ppu_card_temperature_celsius{...}` | 整卡温度 | 32-37 |
+| `ppu_card_power_watts{...}` | 整卡功耗 | 65-99W |
+| `ppu_card_utilization_percent{...}` | 整卡利用率 | **MIG 卡 N/A 不输出**（驱动不暴露，per-GI util 同样不可得；实例忙闲用 pmon 进程存在性/整卡温度功耗侧写降级） |
+| `ppu_card_memory_{used,total}_mib{...}` | 整卡显存 | 1 / 98304 |
+| `ppu_mig_instance_count{index}` | 卡内 MIG 实例数 | 0/1 各 2 |
+| `ppu_mig_instance_info{card,profile,uuid,device}` | 实例结构 | 4×28u.4g48gb |
+
+**部署**（systemd 常驻，`ppu-smi-exporter.service`）：
+
+```ini
+[Unit]
+Description=PPU ppu-smi Prometheus Exporter (810E ZW810E)
+After=network-online.target
+
+[Service]
+# 关键：ppu-smi 的 HGGC/SDK 版本查询依赖 SDK 库路径，
+# clean env 下为 N/A（810E 实锤），必须带 LD_LIBRARY_PATH
+Environment="LD_LIBRARY_PATH=/opt/cpn/pccl/lib:/opt/pg1/CUDA_SDK/lib64:/opt/pg1/lib:/opt/pg1/sailSHMEM/lib:"
+WorkingDirectory=/root/ppu-test
+ExecStart=/usr/bin/python3 /root/ppu-test/ppu-smi-exporter.py --port 9402 --ttl 15
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+# 安装即自检（启动首次采集失败则 ppu_up=0 + healthz 503）
+systemctl daemon-reload && systemctl enable --now ppu-smi-exporter
+curl -s localhost:9402/healthz                 # ok
+curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
+```
+
+**810E 实测记录**：16 卡全出、MIG 4 实例结构正确、TTL 缓存
+（20s 内 3 次 scrape 恰 2 次采集）、MIG 卡 util 正确缺省、
+`LD_LIBRARY_PATH` 缺失时仅版本标签降级 N/A（功能采集不受影响）。
+
+**对接**：Prometheus/ARMS 抓取 `node_ip:9402/metrics`；
+与 §A.4 manager 协同——manager 切分后 exporter 无需重启
+（ppu-smi 子进程按需拉起，结构变化下个 TTL 周期自动反映）。
+
 # 附录 B：离线/受限环境准备
 
 1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与
