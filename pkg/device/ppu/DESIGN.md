@@ -940,7 +940,13 @@ SDK 版本漂移、静态实例物理预切天然防 placement 重叠。走三�
 **B（已落地）**静态布局规划器 `ppu-mig-planner.py`（需求向量→
 枚举最优切分→ppu-mig-ctl 命令序列；目标序：最小缺口→最小浪费→
 保留整卡→聚集切分；810E 实机 4 场景验证含现状幂等，2026-12-11）；
-**C（远期）**HAMi 运行时增删实例，等阿里 SDK 支持实例级操作。
+**C（已落地）**自动重切分 `ppu-mig-manager.py`（annotation 驱动
+reconcile：config → planner 最小变更集 → ppu-mig-ctl 全链执行 →
+state 写回；启动自愈 + 防重入 + 最小变更集；810E 实测扩容/缩减/
+幂等/中断自愈，2026-12-14，§A.2）——对齐 NVIDIA MIG Manager 的
+"决策与执行分离"形态，但**不做 Pod 级实时响应**（切分需 cordon +
+驱逐，秒级响应无意义；上游以队列画像或计划窗口驱动 config）。
+**D（远期）**HAMi 运行时增删实例，等阿里 SDK 支持实例级操作。
 
 ---
 
@@ -955,6 +961,7 @@ SDK 版本漂移、静态实例物理预切天然防 placement 重叠。走三�
 | P2.7 | 可解释性与告警补强（v3.8，§7.6）：`Fit picked` 决策日志（pickTopology 返回组合分数，-1=注解缺失降级）、`PPUMigLayoutMissing` 拓扑缺失 Node Event（10min 去重）、annotator 事件化（Updated/CollectFailed/PatchFailed）、`ppu-mig-ctl` 运维脚本 | 决策可解释（dispatch→picked 两行还原决策链）；静默退化变显式告警；MIG 切分运维三步化 | **完成**（24 包全绿；810E 实测 topology score=300/告警事件 13s 出现，2026-12-11） |
 | P2.8 | B 层静态布局规划器（v3.9，本节）：`scripts/ppu-mig-planner.py`——需求向量（HAMi 记账口径）→ 枚举 16 卡切分组合 → 最优布局 + `ppu-mig-ctl` 命令序列；目标序：最小缺口→最小浪费→保留整卡→聚集切分；`--self-test` 断言 + `--demand-file`/`--demo`/`--current` 模式；文档 DEPLOY.md §A.1 | "每张卡切什么"从运维经验变为可复核计算；缺口显式提示（40×28u 上限 32 缺 8）；与 A 层 ppu-mig-ctl 无缝衔接 | **完成**（810E 实机 4 场景验证：现状幂等 14+2/扩容 12+4/纯整卡全恢复 W=16/demand-file，2026-12-11） |
 | P2.9 | 8g96gb 首切 + 布局注解时序修复（v3.9.1）：① 810E 首切 8g96gb 档位（GI Profile ID 3 + CI 64u.8g96gb Profile ID 18）全闭环；② **CheckHealth 指纹并入 `layout@<updatedAt>`**——注解晚于 allocatable 到达时（annotator 5min 周期 vs 插件 10s 枚举）CustomInfo 卡号停留在旧注解直到下次 allocatable 变化才自愈（64u 首切实锤：`hasCardInfo=false @-1` 退化 default 分支；修复后 `hasCardInfo=true @3 branch=spread`）；③ planner `--current NODE` 变更集模式（读注解对比目标，复用已有 MIG 卡，只输出需变更的卡，DEPLOY.md C.8 回滚预案） | 新档位零盲区上线（planner 输出的每条命令均实机验证过）；卡号信息在注解收敛后 15s ticker 内自动刷新，无需人为触发 allocatable 变化 | **完成**（24 包全绿；810E 实测修复前后对比 `false @-1 default` → `true @3 spread`，2026-12-11） |
+| P2.10 | 自动重切分：`ppu-mig-manager.py`（v3.9.2，§A.2，810E 版 MIG Manager）——annotation 驱动 reconcile 循环：config annotation（planner demand 语法）→ plan_changes 最小变更集 → ppu-mig-ctl 全链执行（drain→disable/enable→verify→restore）→ state/applied-config 写回。状态机防重入；**启动自愈**（stale applying + cordon/exporter 残留检测 → 幂等 restore）；error 需人工清 state 重试；缺口执行最优可达并标注 shortage | 运维/上层只改一个 annotation 即完成重切分（对齐 NVIDIA MIG Manager 形态，决策与执行分离）；执行链全程 journal 可审计；硬中断不落坏态 | **完成**（810E 实测：扩容 add4=[2,3] converged 8==8==8、缩减 del4=[3,2] converged 4==4==4、幂等 idle、伪造中断自愈，2026-12-14） |
 | P3（后续，不在本评审范围） | ① per-规格 ResourceQuota（扩展 `ResourceNames` 为列表）；② 超节点拓扑承接：将阿里超节点层级标签映射到 `--topology-tier-labels`/superpod 体系，验证成组调度在 HAMi 侧的等价性（§6.6）；③ HAMi 动态管理 MIG 实例（经 `ppu-smi`，接口随 SDK 版本变化，需版本探测与兼容层）；④ `gpu-scheduler-policy` 细化 | 另立设计 |
 
 ---

@@ -668,6 +668,80 @@ python3 ppu-mig-planner.py --self-test                           # 内置断言�
 **局限**：静态规划只保证容量供给与聚集形态；哪个 Pod 落哪张卡由
 HAMi Fit 在调度时决定（`Fit picked` 日志，§C.7）。
 
+## A.2 自动重切分：`ppu-mig-manager.py`（annotation 驱动，810E 版 MIG Manager）
+
+> `scripts/ppu-mig-manager.py`：对齐 NVIDIA GPU Operator MIG Manager
+> 形态——运维/上层只改一个 annotation，manager 自动 reconcile
+> （planner 算最小变更集 → ppu-mig-ctl 执行 drain/disable/enable/
+> verify/restore 全链）。810E 实机验证扩容/缩减/幂等/硬中断自愈。
+
+**annotations**（`kubectl annotate --overwrite`，注意值含 `=,/` 须用
+annotation 而非 label）：
+
+| key | 语义 |
+|---|---|
+| `alibabacloud.com/ppu-mig-config` | 目标布局（planner demand 语法，如 `ppu=12,ppu-28u.4g48gb=8`） |
+| `alibabacloud.com/ppu-mig-state` | `disabled` / `applying` / `success[:shortage=N]` / `error:<msg>` |
+| `alibabacloud.com/ppu-mig-applied-config` | 已成功应用的目标值（重启动后防重复执行） |
+
+**部署**（systemd 常驻，`ppu-mig-manager.service`）：
+
+```ini
+[Unit]
+Description=PPU MIG Manager (annotation-driven MIG re-partition)
+After=network-online.target
+
+[Service]
+Environment=KUBECONFIG=/etc/kubernetes/admin.conf
+WorkingDirectory=/root/ppu-test
+ExecStart=/usr/bin/python3 /root/ppu-test/ppu-mig-manager.py --interval 30
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+python3 ppu-mig-manager.py --self-test   # 部署前自检
+systemctl daemon-reload && systemctl enable --now ppu-mig-manager
+```
+
+**使用**（唯一人工动作 = 改 config annotation）：
+
+```bash
+# 扩容：12 整卡 + 4 张 2x4g48gb（8×28u）
+kubectl annotate node <node> alibabacloud.com/ppu-mig-config="ppu=12,ppu-28u.4g48gb=8" --overwrite
+# 缩回基线：14 整卡 + 2 张 2x4g48gb
+kubectl annotate node <node> alibabacloud.com/ppu-mig-config="ppu=14,ppu-28u.4g48gb=4" --overwrite
+# 停用管理（保留现状）
+kubectl annotate node <node> alibabacloud.com/ppu-mig-config="disabled" --overwrite
+```
+
+30s 内 manager 检测到 config 变化并执行；journal 有完整执行链
+（`journalctl -u ppu-mig-manager -f`）。执行期间整节点 cordon
+（drain 语义），verify 三方核对通过后自动 restore（uncordon +
+exporter 重启），`state=success` 收尾。
+
+**状态机与安全约束**：
+
+1. `applying` 中不重入（单线程同步执行）；manager 崩溃/被 stop →
+   systemd 重启 → **启动自愈**：清 stale applying、检测 cordon/
+   exporter 残留自动跑 `ppu-mig-ctl restore`（幂等），reconcile 按
+   现状重算变更集继续——中断不落坏态；
+2. `error` 后跳过重试，人工确认后删除 state annotation 触发：
+   `kubectl annotate node <node> alibabacloud.com/ppu-mig-state-`；
+3. 需求有缺口（如 40×28u 上限 32）→ 执行最优可达布局，
+   `state=success:shortage=8` 显式标注；
+4. 变更集最小化：扩容复用已有 MIG 卡（低卡号）、缩减回收高卡号、
+   跨档位转换复用回收卡——同现状满足的卡不动（810E 实测：扩容只
+   `add4=[2,3]`，缩减只 `del4=[3,2]`，ppu0/ppu1 全程不动）。
+
+**边界**：不做 Pod 级实时响应（Pod Pending 不触发切分）——MIG 配置
+是容量规划决策，切分需 cordon + 驱逐，秒级响应无意义；上游应以队列
+画像驱动 config（planner `--current` + 需求统计），或按计划窗口人工
+改 config。
+
 # 附录 B：离线/受限环境准备
 
 1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与
