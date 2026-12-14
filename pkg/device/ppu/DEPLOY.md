@@ -339,16 +339,19 @@ kubeadm/kubelet/kubectl → init → bridge CNI → 验证）。
 ## 2.4 编译安装自研插件（与方式一的唯一差异）
 
 > **免编译**：仓库 `dist/` 有两个预编译文件——
-> ① `ppu-mig-v3.9.4-linux-amd64.tar.gz`（约 63MB，md5
-> `0191856f0cfee351ae25984f204d122c`）：`scheduler`（md5 与 810E
-> 生产部署 `6fa5ae6d` 字节级一致，可复现构建）+
-> `ppu-mig-device-plugin` + MIG 运维脚本全套 + systemd unit 模板 +
-> `check-deployment.sh` 部署自检（810E 实机验证 ALL CHECKS PASSED）+
+> ① `ppu-mig-v3.9.5-linux-amd64.tar.gz`（约 64MB，md5
+> `fbb2ef5bcdd5271373e649c3b2fea3c8`）：`scheduler`（v3.9.5 锚定
+> git HEAD `9b24c1ea`——merge upstream/master 71 提交：go1.27.5
+> 工具链、googletpu 后端、remotegpu/nvidia/metrics 修复；md5
+> `35ea82de`，810E 生产已部署此版本并冒烟验证 28u Pod Running）+
+> `ppu-mig-device-plugin`（md5 `1f60d1c3`）+ MIG 运维脚本全套 +
+> systemd unit 模板 + `check-deployment.sh` 部署自检 +
 > hami-scheduler 部署参考清单，内附 `README-INSTALL.md` 快速安装；
-> ② `hami-scheduler-image-v3.9.4.tar`（约 125MB，md5
+> ② `hami-scheduler-image-v3.9.5.tar`（约 125MB，md5
 > `348acdf258a7290262a37be6ebe3677b`）：hami-scheduler extender
 > 容器镜像（`hami-scheduler:ppu-test`），`ctr -n k8s.io images
-> import` 导入。无 Go 环境时直接用，本节可跳过。
+> > import` 导入（镜像跨版本稳定：hostPath 遮蔽内置二进制，升级只换
+> 宿主 `bin/scheduler`）。无 Go 环境时直接用，本节可跳过。
 
 **① 编译**（任一 Go ≥1.27 环境；国内需 GOPROXY）：
 
