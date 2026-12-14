@@ -338,12 +338,17 @@ kubeadm/kubelet/kubectl → init → bridge CNI → 验证）。
 
 ## 2.4 编译安装自研插件（与方式一的唯一差异）
 
-> **免编译**：仓库 `dist/ppu-mig-v3.9.4-linux-amd64.tar.gz`（约
-> 63MB，md5 `2621c707bd87582acc20a48851cd5462`）为预编译包——
-> `scheduler`（md5 与 810E 生产部署 `6fa5ae6d` 字节级一致，
-> 可复现构建）+ `ppu-mig-device-plugin` + MIG 运维脚本全套 +
-> systemd units + hami-scheduler 部署参考清单，内附
-> `README-INSTALL.md` 快速安装。无 Go 环境时直接用，本节可跳过。
+> **免编译**：仓库 `dist/` 有两个预编译文件——
+> ① `ppu-mig-v3.9.4-linux-amd64.tar.gz`（约 63MB，md5
+> `0191856f0cfee351ae25984f204d122c`）：`scheduler`（md5 与 810E
+> 生产部署 `6fa5ae6d` 字节级一致，可复现构建）+
+> `ppu-mig-device-plugin` + MIG 运维脚本全套 + systemd unit 模板 +
+> `check-deployment.sh` 部署自检（810E 实机验证 ALL CHECKS PASSED）+
+> hami-scheduler 部署参考清单，内附 `README-INSTALL.md` 快速安装；
+> ② `hami-scheduler-image-v3.9.4.tar`（约 125MB，md5
+> `348acdf258a7290262a37be6ebe3677b`）：hami-scheduler extender
+> 容器镜像（`hami-scheduler:ppu-test`），`ctr -n k8s.io images
+> import` 导入。无 Go 环境时直接用，本节可跳过。
 
 **① 编译**（任一 Go ≥1.27 环境；国内需 GOPROXY）：
 
