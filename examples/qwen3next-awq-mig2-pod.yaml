@@ -1,0 +1,70 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen3next-awq-mig2
+  labels:
+    app: qwen3next-awq-mig2
+spec:
+  # 双 MIG 半卡（2×28u.4g48gb）tp=2 —— 实测不可行（810E 2026-12-16）：
+  # PPU CUDA 层每卡 MIG 恒呈现 1×48GB device，vllm 报
+  # "World size (2) is larger than the number of available GPUs (1)"。
+  # 保留用于复现/回归验证（见 DEPLOY.md §A.6.1）。
+  hostNetwork: true
+  hostIPC: true
+  restartPolicy: Never
+  containers:
+  - name: vllm
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command:
+    - vllm
+    - serve
+    - /models/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit
+    - --served-model-name
+    - qwen3-next-80b-a3b
+    - --port
+    - "8866"
+    - --tensor-parallel-size
+    - "2"
+    - --max-model-len
+    - "8192"
+    - --gpu-memory-utilization
+    - "0.90"
+    env:
+    - name: VLLM_LOGGING_LEVEL
+      value: INFO
+    - name: NCCL_SOCKET_IFNAME
+      value: lo
+    - name: NCCL_DEBUG
+      value: INFO
+    volumeMounts:
+    - name: models
+      mountPath: /models
+    - name: caps
+      mountPath: /dev/alixpu-caps
+    - name: imex
+      mountPath: /dev/alixpu-caps-imex-channels
+    - name: sep
+      mountPath: /dev/alixpu_sep
+    resources:
+      requests:
+        alibabacloud.com/ppu-28u.4g48gb: "2"
+      limits:
+        alibabacloud.com/ppu-28u.4g48gb: "2"
+  volumes:
+  - name: models
+    hostPath:
+      path: /bmcp/models
+      type: Directory
+  - name: caps
+    hostPath:
+      path: /dev/alixpu-caps
+      type: Directory
+  - name: imex
+    hostPath:
+      path: /dev/alixpu-caps-imex-channels
+      type: Directory
+  - name: sep
+    hostPath:
+      path: /dev/alixpu_sep
+      type: CharDevice

@@ -1,0 +1,11 @@
+[Unit]
+Description=PPU device cgroup allow daemon (containerd CRI whitelist workaround)
+After=containerd.service kubelet.service
+
+[Service]
+ExecStart=/bin/bash /root/ppu-test/ppu-cgroup-allow.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

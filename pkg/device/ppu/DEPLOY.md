@@ -955,6 +955,83 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
 与 §A.4 manager 协同——manager 切分后 exporter 无需重启
 （ppu-smi 子进程按需拉起，结构变化下个 TTL 周期自动反映）。
 
+## A.6 PPU Pod 容器内设备访问 + 大模型部署（810E 实测 2026-12-16）
+
+> **cgroup 设备放行（必配，否则 PPU Pod 全部 `driver is not
+> loaded`）**：containerd CRI（1.6.32，cgroup v1 hybrid）默认设备白名单
+> 不含 PPU 字符设备（major 235=alixpu 系、510=sep、511=ctl、
+> 507=imex）；k8s device plugin 的 DeviceMounts 只做 bind mount、
+> **不产生 devices.allow**（无 CDI）→ 容器内 `open("/dev/alixpu")`
+> 恒 EPERM，ppu-smi/torch/vllm 报 "driver is not loaded"。
+>
+> **修复**：宿主守护 `scripts/ppu-cgroup-allow.sh`（systemd
+> `ppu-cgroup-allow.service`）轮询 kubepods 容器 scope，对新容器放行
+> PPU majors。实际隔离不受影响——设备节点仍只由 device plugin 挂载给
+> 被分配的容器：
+>
+> ```bash
+> cp scripts/ppu-cgroup-allow.sh /root/ppu-test/
+> install -m 644 scripts/ppu-cgroup-allow.service /etc/systemd/system/
+> systemctl daemon-reload && systemctl enable --now ppu-cgroup-allow
+> ```
+>
+> 注：HAMi webhook 拒绝"privileged + 隔离设备资源"组合（硬编码，见
+> pkg/scheduler/webhook.go），不能给 PPU Pod 开 privileged 绕过；
+> cgroup v2 节点（BPF 设备过滤）不需要本守护。
+
+**大模型部署示例**（Qwen3-Next-80B-A3B-Instruct-AWQ-4bit，vllm
+0.27.0 + PPU SAIL kernel，810E 单卡 96GB 实测通过）：
+
+1. 镜像 `asllm:2.2.1-post.qwen4.devel-...`（OSS
+   `oss://jefft/images/`，`ctr -n k8s.io images import` 后打短 tag）；
+   模型权重 `oss://jefft/modelsTest/`（ossutil，hosts 指
+   `173.197.64.27`，AK 见厂商文档）；
+2. Pod 清单参考 `examples/qwen3next-80b-a3b-awq-pod.yaml`：
+   `hostNetwork`+`hostIPC`（对齐官方 compose 的 net=host/ipc=host）、
+   hostPath 挂模型盘、请求 `alibabacloud.com/ppu: "1"`（整卡 96GB；
+   MIG 48GB 实例装不下 46GiB 权重）、hostPath 补挂
+   `/dev/alixpu-caps{-imex-channels,}` 与 `/dev/alixpu_sep`；
+3. 引擎注意：**sglang 0.5.22 对该模型的 per-expert packed AWQ 权重
+   remap 缺失**（`KeyError: experts.w2_weight`），**用 vllm**——
+   PPU 专属 kernel 自动启用（SAIL PLA FlashQLA GDN prefill +
+   PPU_DEEPGEMM WNA16 MoE + FA3）；
+4. 加载链（实测约 14 分钟：权重 100s + torch.compile 105s + graph
+   capture/warmup）：KV cache 39.65GiB=137 万 tokens（8K ctx 并发
+   167x），`/health` 200 后 `/v1/chat/completions` 冒烟通过
+   （服务卡 pwr 155W、显存 88.6/96GB）。
+
+### A.6.1 多卡/MIG 部署矩阵（810E 实测 2026-12-16）
+
+| 部署形态 | 结果 | 关键点 |
+| --- | --- | --- |
+| 单卡 96GB（ppu=1, tp=1） | ✅ 推荐基线 | KV 39.65GiB/137 万 tokens |
+| 双卡 tp=2（ppu=2） | ✅ 可行 | **必设 `NCCL_SOCKET_IFNAME=lo`**（见下） |
+| 双 MIG 半卡（ppu-28u.4g48gb=2, tp=2） | ❌ 不可行 | PPU CUDA 层每卡 MIG 恒呈现 1×48GB device |
+
+**双卡 tp=2 要点**（示例 `examples/qwen3next-awq-tp2-pod.yaml`）：
+
+1. **必设 `NCCL_SOCKET_IFNAME=lo`**（单机多卡场景）。810E 有
+   8 个网卡（lo/bond0/bond1-5/cni0），NCCL/pccl bootstrap 自动
+   探测网卡会**挂死**（无超时、无日志，kill 后进程难清、
+   需强删 Pod 等 kubelet 多轮重试）。设 lo 后 pccl
+   `ncclCommInitRank` 秒级完成；
+2. pccl（NCCL 兼容 wrapper，`/usr/local/pccl/nccl_wrapper/`）
+   自动建立 P2P 直连（`Symmetric VA size=96GB`），两卡各
+   ~91.6GB 显存、200W；
+3. HAMi 调度无感（`ppu: 2` 两张整卡，`--tensor-parallel-size 2`
+   与容器内可见设备数一致即可）。
+
+**双 MIG 半卡结论（同权重 80B-AWQ 不可行）**：
+
+- PPU CUDA 层 MIG 模式下，**每卡无论分配几个 MIG 实例，容器内
+  恒呈现 1 个 CUDA device**（实测 `CUDA_VISIBLE_DEVICES=0,1`、
+  `MIG-<uuid1>,MIG-<uuid2>` 均只出 1×48GB；未分配卡设为
+  `CUDA_VISIBLE_DEVICES=1` 时 count=0，授权隔离在 CUDA 层生效）；
+- vllm/sglang 标准语义下多 MIG 无法聚合显存，46GiB 权重 >
+  48GB×0.9=43.2GB 可用 → 单实例 OOM、双实例不聚合；
+- **MIG 半卡适用边界**：≤40GB 量化模型（如 35B AWQ ~20GB）。
+  80B 级权重请用整卡 96GB（单卡或 tp=2 双卡）。
+
 # 附录 B：离线/受限环境准备
 
 1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与

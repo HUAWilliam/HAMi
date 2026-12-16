@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen3next-awq-tp2
+  labels:
+    app: qwen3next-awq-tp2
+spec:
+  # 双整卡 tp=2 对比测试（vs 单卡/双 MIG）
+  hostNetwork: true
+  hostIPC: true
+  restartPolicy: Never
+  containers:
+  - name: vllm
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command:
+    - vllm
+    - serve
+    - /models/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit
+    - --served-model-name
+    - qwen3-next-80b-a3b
+    - --port
+    - "8866"
+    - --tensor-parallel-size
+    - "2"
+    - --max-model-len
+    - "8192"
+    - --gpu-memory-utilization
+    - "0.92"
+    env:
+    - name: VLLM_LOGGING_LEVEL
+      value: INFO
+    - name: NCCL_SOCKET_IFNAME
+      value: lo
+    - name: NCCL_DEBUG
+      value: INFO
+    volumeMounts:
+    - name: models
+      mountPath: /models
+    - name: caps
+      mountPath: /dev/alixpu-caps
+    - name: imex
+      mountPath: /dev/alixpu-caps-imex-channels
+    - name: sep
+      mountPath: /dev/alixpu_sep
+    resources:
+      requests:
+        alibabacloud.com/ppu: "2"
+      limits:
+        alibabacloud.com/ppu: "2"
+  volumes:
+  - name: models
+    hostPath:
+      path: /bmcp/models
+      type: Directory
+  - name: caps
+    hostPath:
+      path: /dev/alixpu-caps
+      type: Directory
+  - name: imex
+    hostPath:
+      path: /dev/alixpu-caps-imex-channels
+      type: Directory
+  - name: sep
+    hostPath:
+      path: /dev/alixpu_sep
+      type: CharDevice
