@@ -1033,13 +1033,16 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
 3. HAMi 调度无感（`ppu: 2` 两张整卡，`--tensor-parallel-size 2`
    与容器内可见设备数一致即可）。
 
-**双 MIG 聚合结论（80B-AWQ 46GiB 不可行，2026-12-17 二轮实锤）**：
+**双 MIG 聚合结论（80B-AWQ 46GiB 不可行，2026-12-17 三轮实锤）**：
 
 - **堵点一（CVD 解析器，单进程路径）**：`CUDA_VISIBLE_DEVICES` 的
   MIG 条目是"终结符"——MIG 打头则只取该 MIG、其后忽略；MIG 不打头
   则只取 MIG 前的设备列表、MIG 及之后全截断。任何组合下 MIG 实例
   无法与任何其他设备共存于同一 CUDA 设备列表（`device_count()`
   上限 = MIG 前设备数）——15 case 矩阵实测（速查表见下）；
+  **第三轮复测（厂商精确 cap 挂载，见 A.6.2）仍复现**：
+  `CVD=MIG-<uuidA>,MIG-<uuidB>` + 每实例精确 cap →
+  `device_count()=1`——**与设备挂载方式无关，纯软件层解析行为**；
 - **堵点二（PCCL，多进程路径）**：即使以 sglang 多机模式模拟双节点
   绕过堵点一（2 进程各绑 1 个 MIG-uuid，清单
   `examples/ppu/qwen4-35b-mig2-tp2-pod.yaml`），PCCL 也不支持
@@ -1049,8 +1052,17 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
   `12 invalid conn type(s)`，dump 在 `/root/.pccl/analyze/`）。
   对照：同版本 PCCL 跨卡双**整卡** tp=2 完全正常——缺陷特定于
   MIG 实例的 transport 建立；
+  **第三轮复测（跨卡双进程 all_reduce，精确 cap/全量挂载两种
+  方式均测）定位更深一层**：`NCCL_DEBUG=INFO` 下 PCCL 打
+  `WARN Failed to get remote device type`
+  （`check_items.cc:87 pcclGetPpuDevInfo`）——**PCCL 对端发现
+  按整卡查询，MIG 实例查不到对端类型** → 通道协商失败 →
+  rank0 假成功（all_reduce 返回本地值）/ rank1 死等。**与 cap
+  挂载方式无关**；
 - **两堵点修任一即可解锁**（厂商侧，详见问题报告
-  `PPU-MIG-MULTI-DEVICE-ISSUE.md` v1.4）；
+  `PPU-MIG-MULTI-DEVICE-ISSUE.md` v1.4；
+  堵点二新证据建议补入 v1.5：PCCL `pcclGetPpuDevInfo` 不支持
+  MIG 实例对端发现）；
 - **MIG 半卡适用边界**：≤43GB 模型单实例部署 + **多服务并发
   （每 Pod 1 实例，当前推荐模式）**。80B 级权重请用整卡 96GB
   （单卡或 tp=2 双卡）。
@@ -1070,6 +1082,56 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
 生效第 1 个实例**（第 2 个待 CVD 解析修复后自动生效，插件注入
 逻辑前瞻正确无需改）；应用侧如需感知全部实例可读
 `PPU_MIG_VISIBLE_DEVICES`。
+
+### A.6.2 MIG 实例精确 cap 挂载（厂商方式，810E 实测 2026-12-17）
+
+厂商给的 MIG 实例容器挂载方式（M890P 示例）：
+
+```bash
+docker run --device /dev/alixpu_ppu0 \
+  --device /dev/alixpu-caps/alixpu-cap769 \
+  --device /dev/alixpu-caps/alixpu-cap1281 \
+  --device /dev/alixpu --device /dev/alixpu_ctl --rm -it <img>
+```
+
+要点：**每个 MIG 实例有专属 cap 设备**（两池各一），容器精确
+挂载本实例的 cap 即可，**不必挂整个 `/dev/alixpu-caps` 目录**
+（挂目录=所有实例的 cap 全可见，失去实例级隔离）。
+
+**810E cap↔实例映射（双实例布局实测）**：
+
+| MIG 实例 | 第一池 cap | 第二池 cap | 编号（hex） |
+| --- | --- | --- | --- |
+| PPU0-GI0 | `alixpu-cap256` | `alixpu-cap16640` | 0x100 / 0x4100 |
+| PPU0-GI4 | `alixpu-cap257` | `alixpu-cap16641` | 0x101 / 0x4101 |
+| PPU1-GI0 | `alixpu-cap1280` | `alixpu-cap17664` | 0x500 / 0x4500 |
+| PPU1-GI4 | `alixpu-cap1281` | `alixpu-cap17665` | 0x501 / 0x4501 |
+
+编号规律：第一池 `0x<PPU 基址（0x100/0x500）×10 + GI 序>`、
+第二池 `0x4000 + 第一池编号`；MIG 切分时驱动自动创建
+（`ls -la /dev/alixpu-caps/` 按时间可辨归属）。
+M890P（厂商示例 cap769=0x301/cap1281=0x501）编号规律不同，
+以实际 `ls` + 实测 alloc 为准。
+
+**MIG 容器最小设备集**（810E 单实例 alloc 实测）：
+`/dev/alixpu_ppu<N>` + 本实例 2 个 cap + `/dev/alixpu` +
+`/dev/alixpu_ctl`。**无需** caps 目录、imex、sep。
+
+**cgroup 注意**：
+- `docker/nerdctl --device` 是**精确 minor 放行**（如
+  `--device /dev/alixpu` → `c 235:0`），bind mount 进来的目录
+  里的 cap 设备**不会自动放行**——手工容器要么逐 cap `--device`，
+  要么加 `--device-cgroup-rule "c 235:* rwm"`；
+- **k8s Pod 无此问题**：自研插件内置 cgroup allow 写的是
+  `c 235:* rwm`（整 major），cap 设备全在 major 235，天然覆盖
+  （`cgroup_allow.go`，无需为 cap 更新代码）。
+
+**定位**：这是 MIG 实例级设备隔离的正确部署姿势（每实例只见
+自己的 cap），供手工容器/排障用；**k8s 路径挂 caps 目录 +
+CVD 绑定已够用**（目录内他实例 cap 可见但 CVD 不绑不读）。
+**注意：精确 cap 挂载不解锁多 MIG 通信**——堵点一/堵点二在
+厂商精确方式下均复现（见 A.6.1 堵点结论第三轮复测）。
+
 
 # 附录 B：离线/受限环境准备
 
@@ -1312,3 +1374,51 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<port>/v1/models
 驱动加载）→ MIG 重建 ~1 分钟 → 35B（35.73GiB 权重）就绪
 ~10 分钟 → 80B（46GiB 权重）就绪 ~12 分钟。全程 35B/80B 服务
 中断约 50 分钟（含排障时间；纯执行约 25 分钟）。
+
+### C.11 PCCL 死锁进程强杀与实例不可用排障（2026-12-17 实锤）
+
+**症状**：MIG 排障中 PCCL 探测进程死锁（见 A.6.1 堵点二），
+`pkill -9` 强杀后，该 MIG 实例上所有新进程报：
+
+```
+torch.AcceleratorError: CUDA error: all HGGC-capable devices are
+  busy or unavailable (hggcErrorDevicesUnavailable)
+[umd error]: HW under unreliable state, a RESET operation is
+  needed! (lnx_device.cpp:1807:GetDeviceError)
+```
+
+**根因**：强杀（SIGKILL）跳过驱动清理路径 → 实例 context 残留 +
+硬件状态机进入 unreliable——与 C.9 同源的驱动级残留，但波及硬件
+状态。**卡级 `ppu-smi -r` 也会被挡**（报
+`active compute processes exist` 但 `ppu-smi -q` 的 Processes
+表显示 None——内部计数与可见进程不一致，reset 死循环）。
+
+**处理**：
+1. **删 Pod 重试调度到干净实例**（临时，实测 3 次挂到脏实例后
+   第 4 次调度到干净实例成功）；
+2. **根治**：实例级重建（A.3 `recreate-mig`，删实例时驱动强制
+   清 context）或整机重启（C.10）；
+3. **预防**：PCCL 死锁进程**禁 pkill -9**——用容器级
+   `nerdctl stop`（SIGTERM 优雅退出）或 `kubectl delete pod`。
+
+### C.12 nerdctl 容器清理误伤 k8s 业务容器（高危，2026-12-17 实锤）
+
+**症状**：清理手工容器时按镜像名匹配（如
+`nerdctl ps -a | grep asllm | xargs nerdctl rm -f`），**把 k8s
+业务 Pod 的容器一并强杀**（nerdctl ps 会列出全部 containerd
+容器，含 k8s 容器；35B/80B 与排障手工容器用同款 asllm 镜像）。
+受害 Pod `exitCode 137`，且 `restartPolicy: Never` 的 Pod 不会
+自动重启（Error 终态，必须 delete + re-apply）。
+
+**铁律**：nerdctl 清理必须排除 k8s 容器：
+
+```bash
+# 正确：只清手工容器（k8s 容器 NAME 带 k8s:// 前缀）
+nerdctl ps -a | grep <目标镜像> | grep -v 'k8s://' | awk '{print $1}' | xargs -r nerdctl rm -f
+```
+
+**附带**：`restartPolicy` 记得按业务定——生产常驻服务用
+`Always`（误杀后 kubelet 自动拉起，本轮 35B/80B 若是 Always 则
+只需等恢复）；`Never` 适合排障/一次性任务。
+
+

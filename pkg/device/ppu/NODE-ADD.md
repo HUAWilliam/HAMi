@@ -267,6 +267,9 @@ ossutil cp -r oss://jefft/modelsTest/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
 | manager 双跑/抖动 | systemd 版与 DS 并存 | `systemctl disable --now ppu-mig-manager` |
 | 重启后 MIG 资源消失 / PPU Pod 卡 `UnexpectedAdmissionError` | **MIG 切分不跨重启持久**（PPU 与 NVIDIA 语义不同），Pod 准入失败是终态 | DEPLOY.md §C.10 重启 SOP：停 exporter → 重建 MIG → recreate pods |
 | 切分报 `No MIG-enabled devices found` 但 `-mig 1` 报 in use | pg-exporter 持有 fd 挡启用（用户态报错误导） | 先 `systemctl stop gpu_exporter`（§C.10 ①） |
+| Pod `Completed` + umd `HW under unreliable state` / `hggcErrorDevicesUnavailable` | PCCL 死锁进程被 `pkill -9` 强杀，实例 context + 硬件状态残留（§C.11） | 删 Pod 重试调度到干净实例；根治走 A.3 recreate-mig 或重启；**预防：死锁进程用容器级 stop，禁 pkill -9** |
+| 卡 `ppu-smi -r` 报 active processes 但 Processes=None | 驱动 context 内部计数残留（§C.9/§C.11），reset 被挡死循环 | 实例级重建（A.3 recreate-mig）或整机重启 |
+| nerdctl 手工容器清理误杀 k8s 业务 Pod（exit 137） | `nerdctl ps` 列出全部容器含 k8s，按镜像 grep 未排除（§C.12） | 清理命令必须 `grep -v 'k8s://'`；受害 Never Pod 需 delete + re-apply |
 
 ---
 
