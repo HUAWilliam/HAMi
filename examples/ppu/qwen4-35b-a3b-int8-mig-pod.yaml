@@ -1,0 +1,118 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen4-35b-a3b-int8-mig
+  labels:
+    app: qwen4-35b-a3b-int8-mig
+spec:
+  # Qwen4-35B-A3B-INT8（W8A8，73.89 GiB 总权重）在 810E 单 MIG（48GB）上的
+  # sglang 部署。2026-12-17 实测通过：中文冒烟回复流畅，usage 正常。
+  #
+  # 能装进 48GB 的三个关键：
+  # 1. PLE 语法表 offload（qwen4 默认开启，--ple-offload-embedding）：
+  #    权重里 38.15 GiB 的 n-gram 嵌入表（ple.ple_embedding.ngram_embedding.*，
+  #    占总权重 52%）留在宿主 pinned memory，Triton gather kernel 直读 host
+  #    指针不搬回显存；GPU 侧仅 35.73 GiB 权重。
+  #    与 --cpu-offload-gb 互斥（sglang 硬检查），关掉它会 OOM（表回显存）。
+  # 2. 宿主 gemm.py 补丁（见下方 gemm-patch 卷）：镜像内 PPU 裁剪版
+  #    sgl_kernel 缺 int8_scaled_mm 算子，补丁为 sgl_kernel/gemm.py 加
+  #    torch._int_mm fallback（PPU cublas int8 GEMM，M<=16 时 pad 到 32，
+  #    PPU 要求 M>16）。部署前把补丁文件放到宿主 /root/ppu-test/patch/gemm.py。
+  # 3. --cuda-graph-bs-decode 显式列表跳过 bs=12 档（12 tokens 的 verify
+  #    graph 会触发 M=12 的 int8 GEMM，已被补丁的 pad 兜住，此处仅保留
+  #    显式档位避免歧义）。
+  hostNetwork: true
+  hostIPC: true
+  restartPolicy: Never
+  containers:
+  - name: sglang
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command:
+    - sglang
+    - serve
+    - --served-model-name
+    - Qwen4-35B-A3B
+    - --model-path
+    - /models/Qwen4-35B-A3B-INT8
+    - --trust-remote-code
+    - --tp-size
+    - "1"
+    - --attention-backend
+    - fa3
+    - --speculative-algorithm
+    - NEXTN
+    - --speculative-num-steps
+    - "3"
+    - --speculative-eagle-topk
+    - "1"
+    - --speculative-num-draft-tokens
+    - "4"
+    - --disable-prefill-cuda-graph
+    - --reasoning-parser
+    - auto
+    - --max-running-requests
+    - "16"
+    # decode graph 档位显式指定（含 12 的默认序列已验证被补丁 pad 兜住，
+    # 显式列表避免歧义；M<=16 的 int8 GEMM 由 gemm 补丁 pad 到 32）
+    - --cuda-graph-bs-decode
+    - "1"
+    - "2"
+    - "4"
+    - "8"
+    - "16"
+    - --mem-fraction-static
+    - "0.9"
+    - --host
+    - 0.0.0.0
+    - --port
+    - "8867"
+    env:
+    - name: SGLANG_WARMUP_TIMEOUT
+      value: "7200"
+    - name: SGLANG_USE_MODELSCOPE
+      value: "1"
+    - name: SGLANG_JIT_DEEPGEMM_PRECOMPILE
+      value: "0"
+    - name: SGLANG_SAIL_PLA_CUDA
+      value: "1"
+    volumeMounts:
+    - name: models
+      mountPath: /models
+    # PPU 裁剪版 sgl_kernel 缺 int8_scaled_mm 算子：
+    # 单文件覆盖 gemm.py，fallback 到 torch._int_mm（PPU 实测可用）
+    - name: gemm-patch
+      mountPath: /usr/local/lib/python3.12/site-packages/sgl_kernel/gemm.py
+      subPath: gemm.py
+    - name: caps
+      mountPath: /dev/alixpu-caps
+    - name: imex
+      mountPath: /dev/alixpu-caps-imex-channels
+    - name: sep
+      mountPath: /dev/alixpu_sep
+    resources:
+      requests:
+        alibabacloud.com/ppu-28u.4g48gb: "1"
+      limits:
+        alibabacloud.com/ppu-28u.4g48gb: "1"
+  volumes:
+  - name: models
+    hostPath:
+      path: /bmcp/models
+      type: Directory
+  - name: gemm-patch
+    hostPath:
+      path: /root/ppu-test/patch
+      type: Directory
+  - name: caps
+    hostPath:
+      path: /dev/alixpu-caps
+      type: Directory
+  - name: imex
+    hostPath:
+      path: /dev/alixpu-caps-imex-channels
+      type: Directory
+  - name: sep
+    hostPath:
+      path: /dev/alixpu_sep
+      type: CharDevice

@@ -1,0 +1,266 @@
+# PPU 新增节点纳管手册（kubeadm 横向扩容 runbook）
+
+> **适用**：单 master（kubeadm）集群新增 PPU 节点（如 810E +
+> node2）。与 DEPLOY.md 的关系：DEPLOY.md 覆盖首节点（810E）全
+> 流程，本文只写**增量**——节点预检/join/节点级组件/资产/多机
+> 验收；组件部署细节引用 DEPLOY.md 对应章节。
+>
+> **基线参照**：810E 实测 2026-12-16；假设新节点同批次交付
+> （驱动预装、数据盘预组）。不同批次按 A 节预检表逐项对齐。
+
+## A. 节点预检（加入集群前，约 10 分钟）
+
+> 速查表如下；**任一项不符的排查与恢复步骤见 A.1 逐项指引**。
+
+| # | 检查项 | 命令 | 810E 基线 | 不符的后果/处置 |
+| --- | --- | --- | --- | --- |
+| 1 | PPU 设备节点 | `ls /dev/alixpu*` | alixpu/ctl/sep/ppu0-15 | 缺→驱动未装，先装厂商驱动 |
+| 2 | 设备 major | `stat -c '%t:%T' /dev/alixpu /dev/alixpu_sep` | 235:0 系/510:0/511:0/507:0 | 变了→cgroup-allow 脚本对应改 |
+| 3 | 驱动/SDK | `ppu-smi -q -i 0`（header） | 2.1.1-rbd / SDK 2.2.0 / CUDA 13.0 | 跨机 pp 需两节点严格一致 |
+| 4 | ppu-smi | `ppu-smi --version` | 1.22 | exporter/脚本依赖此数据面 |
+| 5 | cgroup 版本 | `stat -fc %T /sys/fs/cgroup` | tmpfs（**v1 hybrid**） | cgroup2fs→v2，无需 cgroup-allow |
+| 6 | containerd | `containerd --version` | 1.6.32 | ≥2.0 走 CDI，另行适配 |
+| 7 | kubelet | `kubelet --version` | 与 master 一致 | 版本差过大 join 失败 |
+| 8 | 数据盘 | `df -h /bmcp` | 14T xfs（LVM bmcp_vg-bmcp_lv） | 缺→按厂商文档组 LVM/挂载 |
+| 9 | 网卡 | `ip -4 -o addr show` | 8 网卡，业务网 **bond0** | 记录跨机通信网口（E.5 用） |
+| 10 | /dev/shm | `df -h /dev/shm` | 754G | hostIPC 大模型部署依赖 |
+| 11 | 内存 | `free -g` | 1507G，无 swap | 权重加载/编译需要 |
+
+> 预检全绿再进 B。第 5 项决定 C 节是否必配 ppu-cgroup-allow
+> （v1 节点**必配**，否则所有 PPU Pod `open` 恒 EPERM，见
+> DEPLOY.md §A.6）。
+
+### A.1 预检失败处置指引（逐项）
+
+**#1 设备节点缺失**（`ls /dev/alixpu*` 部分或全部无输出）
+
+```bash
+lsmod | grep -i alixpu            # 驱动模块是否加载
+ls /opt/pg1/                      # 驱动包目录是否完整（810E 基线）
+cat /proc/devices | grep -iE 'alixpu|sep'   # 字符设备注册与 major
+systemctl list-units | grep -i ppu          # 驱动相关服务状态
+```
+
+- 模块未加载：按厂商文档 `modprobe` 或起驱动服务；
+- 模块在但节点缺：devtmpfs 异常，`udevadm trigger` 后复验；
+- 均无效：驱动重装（**厂商支持**，对齐 2.1.1-rbd），重装后
+  重跑本表 #1-#4。
+
+**#2 设备 major 变化**（驱动版本不同导致动态 major 漂移）
+
+```bash
+cat /proc/devices | grep -iE 'alixpu|sep'   # 实际 major
+```
+
+- 改 `ppu-cgroup-allow.sh` 的 MAJORS 列表（基线 235/507/510/511，
+  对应 alixpu 系/imex/sep/ctl）；
+- `systemctl restart ppu-cgroup-allow`，起临时 Pod 复验 open
+  不再 EPERM。
+
+**#3 驱动/SDK 版本不一致**（跨机 pp 场景强约束）
+
+- 单机场景：可容忍小版本差，**记录在案**（跨机前必须对齐）；
+- 跨机场景：node2 升/降到 810E 同版本（2.1.1-rbd/SDK 2.2.0/
+  CUDA 13.0），**先升 node2 再逐项复测本表**；
+- 驱动升级会联动 #1/#2（major 可能漂移），升级后全表重跑。
+
+**#4 ppu-smi 版本不符**
+
+- exporter/ctl/planner 脚本依赖 v1.22 数据面（`mig` 子命令、
+  `--query-ppu` CSV、`-L`）；
+- 处置：从 810E `/opt/pg1/ppu-smi` 拷贝或厂商包对齐版本，
+  复验 `ppu-smi mig -lgi` 可用。
+
+**#5 cgroup 版本判断**
+
+- `tmpfs`（v1 hybrid，810E 基线）：走 C 节默认路径（必配
+  cgroup-allow）；
+- `cgroup2fs`（v2）：**跳过 cgroup-allow**，改验 BPF 设备过滤
+  ——起临时 Pod 实测 open；不通则检查 devices BPF 程序放行规则
+  （本文未覆盖，另行适配）；
+- 混合挂载：确认 `devices` 控制器归属
+  （`grep devices /proc/self/cgroup`），按所属版本走对应路径。
+
+**#6 containerd 版本**
+
+- 1.6.x（基线 1.6.32）：无 CDI，走 cgroup-allow 方案；
+- ≥2.0：有 CDI，可改 `/etc/cdi/` 设备清单方案（本文未覆盖）；
+  为对齐基线建议保持 1.6.x；
+- kubelet ↔ containerd CRI 版本不兼容：对齐 master 侧版本
+  （见 #7）。
+
+**#7 kubelet 版本不符**（join 前提）
+
+```bash
+# 对齐 master 版本（skew 策略：kubelet 不得高于 apiserver 两个小版本）
+kubelet --version                                # node2
+kubectl version --output=yaml | grep gitVersion  # master
+```
+
+- 处置：`mirrors.aliyun.com/kubernetes-yum` 装同版本
+  kubelet/kubeadm/kubectl；已装错用 `yum downgrade`；
+- 建议同时 `yum-plugin-versionlock` 锁版本，防 yum upgrade 漂移。
+
+**#8 数据盘缺失**（`df -h /bmcp` 无输出）
+
+```bash
+lsblk                            # 4×3.5TB nvme 是否在位
+pvs && vgs && lvs                # LVM 是否已组（bmcp_vg-bmcp_lv）
+```
+
+- 已组未挂载：`mount /dev/mapper/bmcp_vg-bmcp_lv /bmcp` 并写
+  /etc/fstab（`defaults,noatime`）；
+- 未组 LVM：按厂商交付文档 `pvcreate/vgcreate/lvcreate -l
+  100%FREE` + `mkfs.xfs`；
+- 无数据盘：D 节资产改放系统盘（容量评估 39.4+49.3GB）或
+  NFS；`/bmcp/models` 路径与 Pod 清单的 hostPath 一致即可。
+
+**#9 网卡拓扑差异**
+
+- 确认 node2 ↔ master 互通网口（`ping <master-bond0-ip>`），
+  记录 bond 名；
+- 无 bond0（命名不同）：E.5 的 `NCCL_SOCKET_IFNAME` 按实际
+  网口名替换；
+- 跨机防火墙：放行 10250（kubelet）/6443（apiserver）/模型
+  服务端口（如 8866）。
+
+**#10 /dev/shm 不足**（大模型场景建议 ≥500G）
+
+```bash
+# tmpfs 默认为内存 50%；不足时 fstab 调整后 remount
+grep /dev/shm /etc/fstab
+mount -o remount,size=754G /dev/shm
+```
+
+**#11 swap 未关 / 内存不足**
+
+```bash
+swapoff -a && sed -i.bak '/swap/s/^/#/' /etc/fstab   # kubelet 要求
+free -g                                                # 复验 swap 全 0
+```
+
+- 内存不足 1507G 基线：评估权重加载（46GB）+ 编译并发 + page
+  cache 峰值后再纳管；多副本场景按副本数放大。
+
+## B. 加入集群（kubeadm join）
+
+```bash
+# 1) master（810E）上生成 join 命令（token 默认 24h 有效）
+kubeadm token create --print-join-command
+
+# 2) 新节点执行输出的命令（containerd socket 为默认时无需
+#    --cri-socket；曾有自定义则加 --cri-socket /run/containerd/...）
+kubeadm join <master-ip>:6443 --token <token> \
+    --discovery-token-ca-cert-hash sha256:<hash>
+
+# 3) master 上验证
+kubectl get nodes                       # 新节点 Ready（CNI 是 DS 自动覆盖）
+kubectl get pods -n kube-system -o wide | grep <node2>   # CNI/kube-proxy 就位
+```
+
+集群级组件**自动覆盖新节点，无需重装/重启**：
+
+| 组件 | 形态 | 新节点表现 |
+| --- | --- | --- |
+| hami-scheduler/webhook | Deployment（kube-system） | 全集群生效 |
+| CNI/kube-proxy | DaemonSet | 自动调度到新节点 |
+| ppu-mig-manager（DS 化） | DaemonSet | 按 nodeSelector 覆盖（C 节打标签） |
+
+## C. PPU 设备链部署（节点级三件套）
+
+组件从 v3.9.6 包（`scripts/`+`systemd/`）或从 810E
+`/root/ppu-test/` 拷贝：
+
+```bash
+# 1) ppu-mig-device-plugin：资源上报（ppu/ppu-28u.4g48gb）
+install -m 755 ppu-mig-device-plugin /usr/local/bin/
+install -m 644 ppu-mig-device-plugin.service /etc/systemd/system/
+
+# 2) ppu-cgroup-allow：cgroup v1 节点必配（放行 PPU 设备 major）
+cp scripts/ppu-cgroup-allow.sh /root/ppu-test/
+install -m 644 scripts/ppu-cgroup-allow.service /etc/systemd/system/
+
+# 3) ppu-smi-exporter（可选，监控 :9402）
+#    注意 unit 里 LD_LIBRARY_PATH（版本标签采集依赖，见 DEPLOY §A.5）
+
+systemctl daemon-reload
+systemctl enable --now ppu-mig-device-plugin ppu-cgroup-allow
+# exporter 可选：systemctl enable --now ppu-smi-exporter
+```
+
+**manager 防双跑**（DS 化后由 DS 覆盖；本机若有 systemd 版先禁用）：
+
+```bash
+systemctl disable --now ppu-mig-manager 2>/dev/null || true
+# 打节点标签（DS nodeSelector + ConfigMap 档位入口）
+kubectl label node <node2> alibabacloud.com/ppu-mig-config-profile=baseline
+```
+
+**验证**：
+
+```bash
+journalctl -u ppu-mig-device-plugin -n 5 | grep serving   # 上报日志
+kubectl describe node <node2> | grep -A4 Allocatable
+# 期望含：alibabacloud.com/ppu 与 ppu-28u.4g48gb（与节点 MIG 布局一致）
+curl -s http://<node2-ip>:9402/metrics | grep ppu_up      # exporter（可选）
+```
+
+## D. 资产拉取（跑大模型才需要）
+
+hosts/ossutil/凭证从 810E 拷贝（`/root/.ossutilconfig`，**权限
+600，含 AK/SK 勿入库**），或按厂商文档配置：
+
+```bash
+# 镜像（39.4GB）+ 模型（49.27GB）内网约 2 分钟（~700MB/s）
+ossutil cp oss://jefft/images/<asllm-tar> /bmcp/images/
+ctr -n k8s.io images import /bmcp/images/<asllm-tar>
+ctr -n k8s.io images tag <导入ID> docker.io/library/asllm:qwen4-devel
+ossutil cp -r oss://jefft/modelsTest/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
+    /bmcp/models/
+```
+
+## E. 多机验收测试矩阵
+
+| # | 测试 | 要点 | 通过标准 |
+| --- | --- | --- | --- |
+| 1 | 双节点调度分布 | 2 个 `ppu: 1` Pod 逐个创建 | 各绑一卡，describe 注解正确 |
+| 2 | ScoreNode 行为观察 | 同构请求连续提交 | 收集打分/绑定日志（大节点语义数据） |
+| 3 | 多副本 Deployment | qwen3next ×2 副本 | 副本分布两节点（hostNetwork 端口错开） |
+| 4 | ConfigMap 档位切换 | node2 独立 label 切 training/baseline | 仅 node2 变更，810E 不受影响 |
+| 5 | 跨机 pp（进阶） | 见下方注意事项 | 先 1-4 全绿再上 |
+
+**E.5 跨机 pp 注意**（vllm 双机 pipeline parallel 等）：
+
+1. `NCCL_SOCKET_IFNAME=bond0`（**跨机不能 lo**；单机多卡才是 lo
+   ——810E 实测多网卡下 NCCL bootstrap 自动探测会挂死，见
+   DEPLOY.md §A.6.1）；
+2. 两节点镜像/模型/驱动/SDK 版本严格一致（A 节 #3）；
+3. hostNetwork 下确认 master_addr/mq_connect_ip 走 bond0 网段
+   且互通。
+
+## F. 验收清单
+
+- [ ] A 节预检表 11 项全绿（cgroup 版本/containerd/kubelet 与基线一致）
+- [ ] `kubectl get nodes` 新节点 Ready
+- [ ] device plugin serving 日志 + 节点 allocatable 出现 ppu 资源
+- [ ] cgroup v1 节点：ppu-cgroup-allow active（`systemctl is-active`）
+- [ ] （可选）exporter `:9402/metrics` 有 ppu_up
+- [ ] 测试 Pod 在新节点正常 open 设备（无 "driver is not loaded"）
+- [ ] E.1/E.2 调度分布符合预期，无 Pending
+- [ ] manager DS 单实例运行（无双跑），档位切换只影响目标节点
+
+## G. 常见问题速查
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| Pod 内 `driver is not loaded` / open EPERM | cgroup v1 设备白名单 | 起 ppu-cgroup-allow（DEPLOY.md §A.6） |
+| NCCL/pccl init 挂死（无日志无超时） | 多网卡 bootstrap 探测 | `NCCL_SOCKET_IFNAME`（单机 lo/跨机 bond0） |
+| privileged Pod 被拒 | HAMi webhook 硬编码拦截 | 不用 privileged（改走 cgroup-allow） |
+| Pod Pending `Insufficient ppu` | device plugin 未起/未上报 | C 节验证三连；看 kubelet 日志 |
+| 新节点 MIG 资源消失 | 官方插件枚举失败 | 换自研 ppu-mig-device-plugin（DEPLOY.md 方式二 §2.4） |
+| manager 双跑/抖动 | systemd 版与 DS 并存 | `systemctl disable --now ppu-mig-manager` |
+
+---
+
+版本：v1（2026-12-16，基于 810E 单节点实测基线编写；双节点实测
+数据待补——完成后回填 E 节实测结果与本节版本）。
