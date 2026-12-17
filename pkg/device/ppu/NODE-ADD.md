@@ -15,9 +15,9 @@
 | # | 检查项 | 命令 | 810E 基线 | 不符的后果/处置 |
 | --- | --- | --- | --- | --- |
 | 1 | PPU 设备节点 | `ls /dev/alixpu*` | alixpu/ctl/sep/ppu0-15 | 缺→驱动未装，先装厂商驱动 |
-| 2 | 设备 major | `stat -c '%t:%T' /dev/alixpu /dev/alixpu_sep` | 235:0 系/510:0/511:0/507:0 | 变了→cgroup-allow 脚本对应改 |
+| 2 | 设备 major | `stat -c '%t:%T' /dev/alixpu /dev/alixpu_sep` | 235:0 系/510:0/511:0/507:0 | 变了→cgroup 放行 majors 对应改（方式二 `--cgroup-allow-majors`/方式一脚本 MAJORS） |
 | 3 | 驱动/SDK | `ppu-smi -q -i 0`（header） | 2.1.1-rbd / SDK 2.2.0 / CUDA 13.0 | 跨机 pp 需两节点严格一致 |
-| 4 | ppu-smi | `ppu-smi --version` | 1.22 | exporter/脚本依赖此数据面 |
+| 4 | ppu-smi | `ppu-smi --version` | 1.22 / 1.31（复测兼容） | exporter/脚本依赖此数据面 |
 | 5 | cgroup 版本 | `stat -fc %T /sys/fs/cgroup` | tmpfs（**v1 hybrid**） | cgroup2fs→v2，无需 cgroup-allow |
 | 6 | containerd | `containerd --version` | 1.6.32 | ≥2.0 走 CDI，另行适配 |
 | 7 | kubelet | `kubelet --version` | 与 master 一致 | 版本差过大 join 失败 |
@@ -26,9 +26,10 @@
 | 10 | /dev/shm | `df -h /dev/shm` | 754G | hostIPC 大模型部署依赖 |
 | 11 | 内存 | `free -g` | 1507G，无 swap | 权重加载/编译需要 |
 
-> 预检全绿再进 B。第 5 项决定 C 节是否必配 ppu-cgroup-allow
-> （v1 节点**必配**，否则所有 PPU Pod `open` 恒 EPERM，见
-> DEPLOY.md §A.6）。
+> 预检全绿再进 B。第 5 项决定 C 节设备放行形态（v1 节点必配：
+> 方式二自研插件已内置 `--cgroup-allow`，方式一官方插件需补
+> ppu-cgroup-allow 守护；v1 下不配则所有 PPU Pod `open` 恒
+> EPERM，见 DEPLOY.md §A.6）。
 
 ### A.1 预检失败处置指引（逐项）
 
@@ -52,10 +53,12 @@ systemctl list-units | grep -i ppu          # 驱动相关服务状态
 cat /proc/devices | grep -iE 'alixpu|sep'   # 实际 major
 ```
 
-- 改 `ppu-cgroup-allow.sh` 的 MAJORS 列表（基线 235/507/510/511，
-  对应 alixpu 系/imex/sep/ctl）；
-- `systemctl restart ppu-cgroup-allow`，起临时 Pod 复验 open
-  不再 EPERM。
+- 改 cgroup 放行 majors（基线 235/507/510/511，对应
+  alixpu 系/imex/sep/ctl）——方式二改插件启动参数
+  `--cgroup-allow-majors` 后 restart；方式一改
+  `ppu-cgroup-allow.sh` 的 MAJORS 后 `systemctl restart
+  ppu-cgroup-allow`；
+- 起临时 Pod 复验 open 不再 EPERM。
 
 **#3 驱动/SDK 版本不一致**（跨机 pp 场景强约束）
 
@@ -67,15 +70,16 @@ cat /proc/devices | grep -iE 'alixpu|sep'   # 实际 major
 **#4 ppu-smi 版本不符**
 
 - exporter/ctl/planner 脚本依赖 v1.22 数据面（`mig` 子命令、
-  `--query-ppu` CSV、`-L`）；
+  `--query-ppu` CSV、`-L`）；v1.31 已于 2026-12-17 复测兼容
+  （ctl drain/recreate-mig/verify/restore 全流程）；
 - 处置：从 810E `/opt/pg1/ppu-smi` 拷贝或厂商包对齐版本，
   复验 `ppu-smi mig -lgi` 可用。
 
 **#5 cgroup 版本判断**
 
-- `tmpfs`（v1 hybrid，810E 基线）：走 C 节默认路径（必配
-  cgroup-allow）；
-- `cgroup2fs`（v2）：**跳过 cgroup-allow**，改验 BPF 设备过滤
+- `tmpfs`（v1 hybrid，810E 基线）：走 C 节默认路径（设备放行
+  必配——方式二插件已内置 `--cgroup-allow`，方式一需脚本）；
+- `cgroup2fs`（v2）：**跳过 cgroup 放行**，改验 BPF 设备过滤
   ——起临时 Pod 实测 open；不通则检查 devices BPF 程序放行规则
   （本文未覆盖，另行适配）；
 - 混合挂载：确认 `devices` 控制器归属
@@ -172,13 +176,15 @@ kubectl get pods -n kube-system -o wide | grep <node2>   # CNI/kube-proxy 就位
 `/root/ppu-test/` 拷贝：
 
 ```bash
-# 1) ppu-mig-device-plugin：资源上报（ppu/ppu-28u.4g48gb）
+# 1) ppu-mig-device-plugin：资源上报 + cgroup 设备放行（内置
+#    --cgroup-allow，默认开；cgroup v1 节点无需再单独部署
+#    ppu-cgroup-allow 守护）
 install -m 755 ppu-mig-device-plugin /usr/local/bin/
 install -m 644 ppu-mig-device-plugin.service /etc/systemd/system/
 
-# 2) ppu-cgroup-allow：cgroup v1 节点必配（放行 PPU 设备 major）
-cp scripts/ppu-cgroup-allow.sh /root/ppu-test/
-install -m 644 scripts/ppu-cgroup-allow.service /etc/systemd/system/
+# 2) 方式一（官方插件）节点才需要：ppu-cgroup-allow 独立守护
+# cp scripts/ppu-cgroup-allow.sh /root/ppu-test/
+# install -m 644 scripts/ppu-cgroup-allow.service /etc/systemd/system/
 
 # 3) ppu-smi-exporter（可选，监控 :9402）
 #    注意 unit 里 LD_LIBRARY_PATH（版本标签采集依赖，见 DEPLOY §A.5）
@@ -243,7 +249,7 @@ ossutil cp -r oss://jefft/modelsTest/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
 - [ ] A 节预检表 11 项全绿（cgroup 版本/containerd/kubelet 与基线一致）
 - [ ] `kubectl get nodes` 新节点 Ready
 - [ ] device plugin serving 日志 + 节点 allocatable 出现 ppu 资源
-- [ ] cgroup v1 节点：ppu-cgroup-allow active（`systemctl is-active`）
+- [ ] cgroup v1 节点：插件日志出现 `cgroup allow: scanning ...`（内置版）；方式一节点 `ppu-cgroup-allow` active
 - [ ] （可选）exporter `:9402/metrics` 有 ppu_up
 - [ ] 测试 Pod 在新节点正常 open 设备（无 "driver is not loaded"）
 - [ ] E.1/E.2 调度分布符合预期，无 Pending
@@ -253,12 +259,14 @@ ossutil cp -r oss://jefft/modelsTest/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
 
 | 现象 | 原因 | 处置 |
 | --- | --- | --- |
-| Pod 内 `driver is not loaded` / open EPERM | cgroup v1 设备白名单 | 起 ppu-cgroup-allow（DEPLOY.md §A.6） |
+| Pod 内 `driver is not loaded` / open EPERM | cgroup v1 设备白名单 | 方式二已内置（`--cgroup-allow`）；方式一起 ppu-cgroup-allow（DEPLOY.md §A.6） |
 | NCCL/pccl init 挂死（无日志无超时） | 多网卡 bootstrap 探测 | `NCCL_SOCKET_IFNAME`（单机 lo/跨机 bond0） |
 | privileged Pod 被拒 | HAMi webhook 硬编码拦截 | 不用 privileged（改走 cgroup-allow） |
 | Pod Pending `Insufficient ppu` | device plugin 未起/未上报 | C 节验证三连；看 kubelet 日志 |
 | 新节点 MIG 资源消失 | 官方插件枚举失败 | 换自研 ppu-mig-device-plugin（DEPLOY.md 方式二 §2.4） |
 | manager 双跑/抖动 | systemd 版与 DS 并存 | `systemctl disable --now ppu-mig-manager` |
+| 重启后 MIG 资源消失 / PPU Pod 卡 `UnexpectedAdmissionError` | **MIG 切分不跨重启持久**（PPU 与 NVIDIA 语义不同），Pod 准入失败是终态 | DEPLOY.md §C.10 重启 SOP：停 exporter → 重建 MIG → recreate pods |
+| 切分报 `No MIG-enabled devices found` 但 `-mig 1` 报 in use | pg-exporter 持有 fd 挡启用（用户态报错误导） | 先 `systemctl stop gpu_exporter`（§C.10 ①） |
 
 ---
 

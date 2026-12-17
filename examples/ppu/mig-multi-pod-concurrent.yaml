@@ -1,0 +1,109 @@
+# MIG 多服务并发部署示例（2026-12-17 810E 实测通过）
+#
+# 模式：每 Pod 请求 1 个 MIG 实例（alibabacloud.com/ppu-28u.4g48gb: 1），
+# 多 Pod 并发部署——当前驱动限制下 MIG 的推荐使用模式
+# （多实例聚合 tp2 走不通，见 DEPLOY.md A.6.1 部署矩阵）。
+#
+# 实测场景：35B 生产 Pod（qwen4-35b-a3b-int8-mig，占 PPU0-GI4）+
+# probe-a + probe-b 三 Pod 并发，其中 probe-b 与 35B 同卡不同实例
+# （kubelet 分 PPU0-GI0 给 probe-b 时验证同卡双实例各绑 1 Pod）：
+#   - 三 Pod 同时 Running，各自实例显存独立增长，无串扰；
+#   - device plugin 注入各自分配实例的 MIG-uuid（CVD）与
+#     PPU_MIG_VISIBLE_DEVICES，绑定/隔离全部正确；
+#   - 多服务各绑 1 实例（如 35B + 7B 两档模型混部）同理可用。
+#
+# 用法：kubectl apply -f mig-multi-pod-concurrent.yaml
+# 观察：kubectl get pods -o wide && ppu-smi（MIG devices 表逐实例显存）
+# 清理：kubectl delete -f mig-multi-pod-concurrent.yaml
+apiVersion: v1
+kind: List
+metadata: {}
+items:
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: mig-probe-a
+  spec:
+    restartPolicy: Never
+    containers:
+    - name: probe
+      image: docker.io/library/asllm:2.2.1
+      imagePullPolicy: IfNotPresent
+      command:
+      - bash
+      - -c
+      - |
+        echo "=== probe A env ==="
+        env | grep -E 'CUDA_VISIBLE|PPU_MIG'
+        python3 -c "import torch; n = torch.cuda.device_count(); print('count:', n); x = torch.zeros(1024, 1024, device='cuda:0'); print('alloc test ok:', float(x.sum()) == 0.0)"
+        echo "=== probe A done, sleeping 600s ==="
+        sleep 600
+      volumeMounts:
+      - name: caps
+        mountPath: /dev/alixpu-caps
+      - name: imex
+        mountPath: /dev/alixpu-caps-imex-channels
+      - name: sep
+        mountPath: /dev/alixpu_sep
+      resources:
+        requests:
+          alibabacloud.com/ppu-28u.4g48gb: "1"
+        limits:
+          alibabacloud.com/ppu-28u.4g48gb: "1"
+    volumes:
+    - name: caps
+      hostPath:
+        path: /dev/alixpu-caps
+        type: Directory
+    - name: imex
+      hostPath:
+        path: /dev/alixpu-caps-imex-channels
+        type: Directory
+    - name: sep
+      hostPath:
+        path: /dev/alixpu_sep
+        type: CharDevice
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: mig-probe-b
+  spec:
+    restartPolicy: Never
+    containers:
+    - name: probe
+      image: docker.io/library/asllm:2.2.1
+      imagePullPolicy: IfNotPresent
+      command:
+      - bash
+      - -c
+      - |
+        echo "=== probe B env ==="
+        env | grep -E 'CUDA_VISIBLE|PPU_MIG'
+        python3 -c "import torch; n = torch.cuda.device_count(); print('count:', n); x = torch.zeros(1024, 1024, device='cuda:0'); print('alloc test ok:', float(x.sum()) == 0.0)"
+        echo "=== probe B done, sleeping 600s ==="
+        sleep 600
+      volumeMounts:
+      - name: caps
+        mountPath: /dev/alixpu-caps
+      - name: imex
+        mountPath: /dev/alixpu-caps-imex-channels
+      - name: sep
+        mountPath: /dev/alixpu_sep
+      resources:
+        requests:
+          alibabacloud.com/ppu-28u.4g48gb: "1"
+        limits:
+          alibabacloud.com/ppu-28u.4g48gb: "1"
+    volumes:
+    - name: caps
+      hostPath:
+        path: /dev/alixpu-caps
+        type: Directory
+    - name: imex
+      hostPath:
+        path: /dev/alixpu-caps-imex-channels
+        type: Directory
+    - name: sep
+      hostPath:
+        path: /dev/alixpu_sep
+        type: CharDevice

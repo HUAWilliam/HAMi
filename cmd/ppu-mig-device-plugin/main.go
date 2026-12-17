@@ -131,6 +131,9 @@ func main() {
 	kubeconfig := flag.String("kubeconfig", "", "K8s kubeconfig 路径（为空时尝试 in-cluster 配置；两者都不可用时布局注解功能跳过，插件照常运行）")
 	nodeName := flag.String("node-name", "", "节点名（为空时用主机名；DaemonSet 部署建议经 downward API 注入 spec.nodeName）")
 	topoInterval := flag.Duration("topo-annotate-interval", 5*time.Minute, "布局+拓扑注解采集间隔")
+	cgroupAllow := flag.Bool("cgroup-allow", true, "放行 kubepods 容器 scope 的 PPU 字符设备 major（containerd 1.6.x 无 CDI 时 PPU Pod 必配；cgroup v2/root 不存在自动跳过）")
+	cgroupAllowRoot := flag.String("cgroup-allow-root", "/sys/fs/cgroup/devices/kubepods.slice", "cgroup devices 控制器 kubepods.slice 路径")
+	cgroupAllowMajors := flag.String("cgroup-allow-majors", "235,507,510,511", "放行的 PPU 字符设备 major（逗号分隔：alixpu 系/imex/sep/ctl）")
 	flag.Parse()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -146,6 +149,10 @@ func main() {
 	enumerator := &Enumerator{PPUSmiPath: *ppuSmiPath}
 	if anno := NewAnnotator(enumerator, resolveNodeName(*nodeName), *kubeconfig); anno != nil {
 		go anno.Run(ctx, *topoInterval)
+	}
+
+	if *cgroupAllow {
+		go NewCgroupAllower(*cgroupAllowRoot, parseMajors(*cgroupAllowMajors), 2*time.Second).Run(ctx)
 	}
 
 	m := &manager{

@@ -13,8 +13,10 @@
 | 两种插件间转换 | 见方式三 | 官方 ↔ 自研 插件切换教程 |
 
 已实测环境（方式二全程验证通过）：PPU-ZW810E（16 卡 × 98304MiB）、
-Alibaba Cloud Linux 3（内核 5.10.134）、驱动 2.1.1-rbd225061717、
-ppu-smi v1.22、K8s v1.28.15、containerd 1.6.32。
+Alibaba Cloud Linux 3（内核 5.10.134）、驱动 2.1.1-rbd225、
+ppu-smi v1.22（初测）/ **v1.31**（HGGC 13.3，2026-12-17 复测：
+`ppu-mig-ctl` drain/recreate-mig/verify/restore 全流程兼容）、
+K8s v1.28.15、containerd 1.6.32。
 
 > **公共依赖**：两种方式都只依赖驱动自带的 `ppu-smi` 与
 > `/dev/alixpu_ppu<N>` 设备节点。以下组件**与 PPU 调度无关**、均不必
@@ -964,10 +966,17 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
 > **不产生 devices.allow**（无 CDI）→ 容器内 `open("/dev/alixpu")`
 > 恒 EPERM，ppu-smi/torch/vllm 报 "driver is not loaded"。
 >
-> **修复**：宿主守护 `scripts/ppu-cgroup-allow.sh`（systemd
-> `ppu-cgroup-allow.service`）轮询 kubepods 容器 scope，对新容器放行
-> PPU majors。实际隔离不受影响——设备节点仍只由 device plugin 挂载给
-> 被分配的容器：
+> **修复（两种形态，2026-12-17 实测验证）**：
+>
+> - **方式二（自研插件）**：**已内置**（`--cgroup-allow`，默认开）
+>   ——插件每 2s 递归扫描 kubepods 容器 scope 幂等放行
+>   （`devices.list` 已含首个 major 或 `a *:*` 特权 scope 即跳过），
+>   无需部署脚本；实测端到端通过（脚本版停用后 probe Pod 纯内置
+>   版放行，`alloc test ok: True`）；majors 可经
+>   `--cgroup-allow-majors` 调整；
+> - **方式一（官方插件）**：官方插件无此能力，**需补配宿主守护**
+>   `scripts/ppu-cgroup-allow.sh`（systemd `ppu-cgroup-allow.service`），
+>   兼自研插件的手工兜底：
 >
 > ```bash
 > cp scripts/ppu-cgroup-allow.sh /root/ppu-test/
@@ -1000,13 +1009,16 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
    167x），`/health` 200 后 `/v1/chat/completions` 冒烟通过
    （服务卡 pwr 155W、显存 88.6/96GB）。
 
-### A.6.1 多卡/MIG 部署矩阵（810E 实测 2026-12-16）
+### A.6.1 多卡/MIG 部署矩阵（810E 实测 2026-12-16/17 两轮）
 
 | 部署形态 | 结果 | 关键点 |
 | --- | --- | --- |
 | 单卡 96GB（ppu=1, tp=1） | ✅ 推荐基线 | KV 39.65GiB/137 万 tokens |
 | 双卡 tp=2（ppu=2） | ✅ 可行 | **必设 `NCCL_SOCKET_IFNAME=lo`**（见下） |
-| 双 MIG 半卡（ppu-28u.4g48gb=2, tp=2） | ❌ 不可行 | PPU CUDA 层每卡 MIG 恒呈现 1×48GB device |
+| 单 MIG 实例（ppu-28u.4g48gb=1） | ✅ 可行 | 35B-A3B-INT8 35.73GiB 进 48GB，~110 tok/s |
+| 多服务并发（每 Pod 1 实例） | ✅ 推荐 | 3 Pod 并发实测（含同卡双实例各绑 1 Pod），互不串扰 |
+| 双 MIG 聚合 tp=2（单进程） | ❌ 不可行 | 堵点一：CVD 解析器 MIG 终结符（见下速查） |
+| 双 MIG 聚合 tp=2（sglang 多机模拟） | ❌ 不可行 | 堵点二：PCCL 集合通信不支持 MIG 实例（见下） |
 
 **双卡 tp=2 要点**（示例 `examples/qwen3next-awq-tp2-pod.yaml`）：
 
@@ -1021,16 +1033,43 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
 3. HAMi 调度无感（`ppu: 2` 两张整卡，`--tensor-parallel-size 2`
    与容器内可见设备数一致即可）。
 
-**双 MIG 半卡结论（同权重 80B-AWQ 不可行）**：
+**双 MIG 聚合结论（80B-AWQ 46GiB 不可行，2026-12-17 二轮实锤）**：
 
-- PPU CUDA 层 MIG 模式下，**每卡无论分配几个 MIG 实例，容器内
-  恒呈现 1 个 CUDA device**（实测 `CUDA_VISIBLE_DEVICES=0,1`、
-  `MIG-<uuid1>,MIG-<uuid2>` 均只出 1×48GB；未分配卡设为
-  `CUDA_VISIBLE_DEVICES=1` 时 count=0，授权隔离在 CUDA 层生效）；
-- vllm/sglang 标准语义下多 MIG 无法聚合显存，46GiB 权重 >
-  48GB×0.9=43.2GB 可用 → 单实例 OOM、双实例不聚合；
-- **MIG 半卡适用边界**：≤40GB 量化模型（如 35B AWQ ~20GB）。
-  80B 级权重请用整卡 96GB（单卡或 tp=2 双卡）。
+- **堵点一（CVD 解析器，单进程路径）**：`CUDA_VISIBLE_DEVICES` 的
+  MIG 条目是"终结符"——MIG 打头则只取该 MIG、其后忽略；MIG 不打头
+  则只取 MIG 前的设备列表、MIG 及之后全截断。任何组合下 MIG 实例
+  无法与任何其他设备共存于同一 CUDA 设备列表（`device_count()`
+  上限 = MIG 前设备数）——15 case 矩阵实测（速查表见下）；
+- **堵点二（PCCL，多进程路径）**：即使以 sglang 多机模式模拟双节点
+  绕过堵点一（2 进程各绑 1 个 MIG-uuid，清单
+  `examples/ppu/qwen4-35b-mig2-tp2-pod.yaml`），PCCL 也不支持
+  MIG 实例间集合通信——同卡 2 实例 `Duplicate PPU detected`
+  直接拒绝建组；跨卡 2 实例 `ncclCommInitRank` 假成功（Init
+  COMPLETE）后**首个 broadcast kernel 死锁**（PCCL RAS 诊断
+  `12 invalid conn type(s)`，dump 在 `/root/.pccl/analyze/`）。
+  对照：同版本 PCCL 跨卡双**整卡** tp=2 完全正常——缺陷特定于
+  MIG 实例的 transport 建立；
+- **两堵点修任一即可解锁**（厂商侧，详见问题报告
+  `PPU-MIG-MULTI-DEVICE-ISSUE.md` v1.4）；
+- **MIG 半卡适用边界**：≤43GB 模型单实例部署 + **多服务并发
+  （每 Pod 1 实例，当前推荐模式）**。80B 级权重请用整卡 96GB
+  （单卡或 tp=2 双卡）。
+
+**CVD 解析语义速查（15 case 矩阵实测，ppu-smi v1.31 / asllm 2.2.1）**：
+
+| `CUDA_VISIBLE_DEVICES` | 实际生效 |
+| --- | --- |
+| `MIG-<uuid>` | 该 MIG 实例（唯一正确用法） |
+| `MIG-<uuid>,<任何>,…` | **只 `MIG-<uuid>`**（MIG 条目=终结符，其后全忽略） |
+| `4,2,MIG-<uuid>,…` | **只 PPU4,PPU2**（MIG 前定稿，MIG 及之后截断） |
+| `GPU-<uuid>` | 整卡 uuid 绑定（前缀是 `GPU-`，多条目可 count=2） |
+| `PPU-<uuid>` | **无效**（count=0，勿用） |
+
+含义：多实例请求（`ppu-28u.4g48gb: 2`）的 Pod 被注入
+`CUDA_VISIBLE_DEVICES=MIG-<uuid1>,MIG-<uuid2>`，当前驱动下**实际
+生效第 1 个实例**（第 2 个待 CVD 解析修复后自动生效，插件注入
+逻辑前瞻正确无需改）；应用侧如需感知全部实例可读
+`PPU_MIG_VISIBLE_DEVICES`。
 
 # 附录 B：离线/受限环境准备
 
@@ -1162,3 +1201,114 @@ verify 三方核对）、无 `PPUMigLayoutMissing` 事件。
 **注**：布局注解（`alibabacloud.com/ppu-mig-layout`）由插件维护，
 随插件回滚自动回到旧版本行为；注解本身向后兼容（version 字段），
 旧调度器忽略不识别的注解内容即可，无需清理。
+
+### C.9 驱动 context 泄漏排障（2026-12-17 实锤，生产风险）
+
+**症状**：某 MIG 实例或整卡上，新 Pod 容器内任何 CUDA 初始化
+（`torch.cuda` import 后首次用卡）报：
+
+```
+[umd error]: HW under unreliable state, a RESET operation is needed! (lnx_device.cpp:1807:GetDeviceError)
+torch.AcceleratorError: CUDA error: all HGGC-capable devices are busy or unavailable
+Search for `hggcErrorDevicesUnavailable' ...
+```
+
+此前该设备上曾有进程 hang 后被强杀（`--force --grace-period=0`
+删 Pod / `timeout` KILL / OOMKill 等）。
+
+**根因**：进程异常终止后 CUDA context **驱动级残留**（实测
+15 分钟以上不回收、跨容器持久）→ 该设备拒绝一切新 context。
+**生产风险：单 Pod 崩溃放大为实例级故障**——后续调度到该实例的
+Pod 全部启动失败（CrashLoop），直到实例重建。
+
+**自愈（MIG 实例级，实测有效）**：
+
+```bash
+bash ppu-mig-ctl.sh drain <卡>              # cordon + 停 gpu_exporter + 等 fd 释放
+bash ppu-mig-ctl.sh recreate-mig <卡> <gi>  # 原位重建泄漏实例（同卡邻居不动）
+bash ppu-mig-ctl.sh verify                  # 三方核对 converge
+bash ppu-mig-ctl.sh restore                 # uncordon + 起 exporter
+```
+
+实测：PPU0-GI0 / PPU1-GI0 泄漏后原位重建（新 uuid），35B Pod 随即
+被 kubelet 调度到重建实例并完整服务（:8867 冒烟 200 OK）。
+
+**整卡级（幽灵记录）**：死进程的 active compute 记录未被驱动清除
+——`ppu-smi -r -i <卡>` 报 `active compute processes exist` 但
+PID 表**为空**（幽灵记录；**非僵尸进程**——OS 进程表/设备 fd 全
+干净，残留仅在驱动数据结构 + 硬件状态，实测 PPU4 假 `PPU-Util
+100%`、功耗 167W/400W、显存 1MiB）→ reset 被挡，**仅整机重启可清**。
+**实测治愈（2026-12-17）**：整机重启后 PPU4 完全恢复，正常承载
+80B AWQ（VLLM::EngineCore 88696MiB，推理正常）。
+当前 ppu-smi 无 busy/健康标志可读（umd error 仅 open 设备时打印），
+自动探测依赖厂商暴露状态（问题报告 v1.4 已提需求）；当前以本节
+手动排障 + 监控 Pod CrashLoop 间接发现。
+
+**预防**：对 PPU Pod 优先优雅退出（`kubectl delete pod` 默认
+grace），避免 `--force --grace-period=0`（SIGKILL 后 context
+必残留）；推理引擎 hang 排障场景预期到泄漏，事后来一轮
+recreate-mig。
+
+### C.10 整机重启恢复 SOP（810E 实测 2026-12-17）
+
+> **关键行为：PPU MIG 切分不跨重启持久**（与 NVIDIA MIG 持久化
+> 语义**不同**）——重启后 MIG 模式与实例全部丢失（`ppu-smi -L`
+> 无 MIG 行、`ppu-smi mig -lgip` 报 `No MIG-enabled devices
+> found`）。同时 Profile ID 跨重启漂移（实测重启前 4g48gb=5，
+> 重启后=9），**切分命令用短名语法勿用 Profile ID**。以下为
+> 实测验证的完整恢复序列。
+
+**① 停 gpu_exporter（必须先做）**
+
+pg-exporter 持有全部 PPU 设备 fd，挡 `-mig 1`（内核日志实锤：
+`[alixpu] PPU0000 contains 2 active process, please try reset
+later ... Process[pg-exporter]`；用户态报错为误导性的
+`MIG resources are in use`）：
+
+```bash
+systemctl stop gpu_exporter
+```
+
+**② 重建 MIG（短名 `<profile>:<placement>`，跨重启稳定）**
+
+```bash
+ppu-smi -mig 1 -i 0 && sleep 2
+ppu-smi mig -cgi 4g48gb:0 -C -i 0    # GI0
+ppu-smi mig -cgi 4g48gb:4 -C -i 0    # GI4
+# PPU1 同理（-i 1）
+ppu-smi -L | grep -c MIG             # 应 4
+```
+
+**③ 等插件上报（10s 枚举间隔）后核对 allocatable**
+
+```bash
+sleep 15
+kubectl get node <node> -o jsonpath='{.status.allocatable}'
+# 预期 alibabacloud.com/ppu=14 + ppu-28u.4g48gb=4
+```
+
+**④ recreate 全部 PPU Pod（`UnexpectedAdmissionError` 是终态）**
+
+重启后 MIG 实例 UUID 全新、kubelet checkpoint 分配记录失效 →
+原 Pod 卡 `UnexpectedAdmissionError` **不会自愈**，必须删除重建：
+
+```bash
+kubectl delete pod <pod> --grace-period=5
+kubectl apply -f <pod.yaml>
+```
+
+**Pod 状态陷阱**：重启完成后 Pod 可能先显示 Running（kubelet
+陈旧状态），分钟级后才翻转为 `UnexpectedAdmissionError`——
+以服务冒烟为准，勿信 kubectl 状态。
+
+**⑤ 恢复监控 + 冒烟验证**
+
+```bash
+systemctl start gpu_exporter
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<port>/v1/models
+```
+
+**实测恢复时序**（2026-12-17，16 卡机器）：重启 ~8 分钟（POST +
+驱动加载）→ MIG 重建 ~1 分钟 → 35B（35.73GiB 权重）就绪
+~10 分钟 → 80B（46GiB 权重）就绪 ~12 分钟。全程 35B/80B 服务
+中断约 50 分钟（含排障时间；纯执行约 25 分钟）。
