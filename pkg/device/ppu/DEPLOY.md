@@ -894,33 +894,45 @@ scp hami-scheduler.tar <worker>: && ssh <worker> \
    RBAC 仅 nodes(get/patch) + pods(get/list/delete) +
    configmaps(get)。
 
-## A.5 监控：`ppu-smi-exporter.py`（810E 实测 2026-12-14）
+## A.5 监控：`ppu-smi-exporter.py`（810E 实测 2026-12-14，v2 扩展 2026-12-21）
 
-> 官方 `ack-ppu-exporter`（v2.0.0，镜像
-> `gpu-prometheus-exporter-ppu:ppu-v4.5.3-...`，面向 M890P）在
-> 810E **不可用**：需要 PPU DCGM 4.x（`libdcgm.so.4`），810E 出厂
-> 为 datacenter-gpu-manager 3.0.25（`.so.3`），镜像自带 3.0.41 shim
-> 无效（exporter 在 dlopen 前置失败，LD_DEBUG 实锤 dlopen 未发生）。
-> 除非厂商提供 PPU gpu-manager 4.8.2+，否则用本节自制 exporter。
+> 官方 `ack-ppu-exporter` 在 810E 需 SONAME patch 三坑才能跑（见
+> §C.13），且**无 MIG 实例维度**。v2 已扩展自研 exporter 覆盖官方
+> 全部指标族并超出（605 行/33 族 vs 官方 533 行/31 族），**单套
+> 部署替代官方**，官方 probe 仅留作对照。
 
 `scripts/ppu-smi-exporter.py`：python3 标准库零依赖（810E 系统
-python3.6 兼容），轮询 ppu-smi v1.22，Prometheus 文本格式，
-`:9402/metrics`（TTL 缓存 15s，对齐 ARMS 默认采集间隔）。
+python3.6 兼容），Prometheus 文本格式，`:9402/metrics`。
 
-**指标面**（实测 16 卡 = 103 条）：
+**v2 三层采集架构**（各层独立 TTL 缓存 + 锁，互不阻塞）：
+
+| 层 | 数据源 | TTL | 内容 |
+|---|---|---|---|
+| 快变 | `--query-ppu` csv（16 字段批量） | 15s | 温度/功耗/util/显存/SM 时钟/PCIe Gen+Width+Tx/Rx |
+| 慢变 | `-q` 全卡解析，**按 PPU UUID 关联** csv 卡 | 60s | MEM 时钟/DRAM ECC（Volatile+Aggregate）/行重映射/退役页/Throttle Reasons |
+| 分配 | `kubectl`（可选，缺失优雅降级） | 60s | node annotation `alibabacloud.com/ppu-mig-layout` + `ppu-mig-applied-config`（自研 plugin annotator 同源）+ 全集群 pod `hami.io/ppu-devices-allocated` |
+
+**指标面**（v2 实测 16 卡 = 605 行/33 族）：
 
 | 指标 | 语义 | 810E 实测 |
 |---|---|---|
-| `ppu_up` | 采集健康 | 1 |
-| `ppu_card_count` | 挂卡数 | 16 |
+| `ppu_up` / `ppu_card_count` | 采集健康/挂卡数 | 1 / 16 |
 | `ppu_driver_info{driver,hggc,sdk}` | 版本三元组 | 2.1.1-rbd / 13.0 / 2.0.0 |
 | `ppu_card_info{index,uuid,name,mig_mode}` | 卡信息 + MIG 开关 | 0/1 为 mig_mode=1 |
-| `ppu_card_temperature_celsius{...}` | 整卡温度 | 32-37 |
-| `ppu_card_power_watts{...}` | 整卡功耗 | 65-99W |
-| `ppu_card_utilization_percent{...}` | 整卡利用率 | **MIG 卡 N/A 不输出**（驱动不暴露，per-GI util 同样不可得；实例忙闲用 pmon 进程存在性/整卡温度功耗侧写降级） |
-| `ppu_card_memory_{used,total}_mib{...}` | 整卡显存 | 1 / 98304 |
-| `ppu_mig_instance_count{index}` | 卡内 MIG 实例数 | 0/1 各 2 |
-| `ppu_mig_instance_info{card,profile,uuid,device}` | 实例结构 | 4×28u.4g48gb |
+| `ppu_card_temperature_celsius` / `ppu_card_memory_temperature_celsius` | 整卡/显存温度 | 32-37 / 35-37 |
+| `ppu_card_power_watts` / `ppu_card_power_limit_watts` | 整卡功耗/上限 | 65-99W / 400W |
+| `ppu_card_utilization_percent` / `ppu_card_memory_utilization_percent` | 整卡/显存带宽利用率 | **MIG 卡 N/A 不输出**（驱动不暴露 per-GI util） |
+| `ppu_card_memory_{used,total}_mib` | 整卡显存 | **MIG 卡 memory.used 为驱动占位值 1MiB**（不聚合实例显存，实例级走 `ppu-smi mig` 查询） |
+| `ppu_card_{sm,mem}_clock_mhz` | SM/MEM 时钟 | 200 / 1800 |
+| `ppu_card_pcie_link_{gen,width}` / `ppu_card_pcie_{tx,rx}_kbps` | PCIe 链路+吞吐 | 5 / 8 / 0-高负载有值 |
+| `ppu_card_ecc_dram_{correctable,uncorrectable}_{volatile,aggregate}` | DRAM ECC 四元组 | 0 |
+| `ppu_card_remapped_rows_{correctable,uncorrectable}` / `ppu_card_row_remap_failed` | 行重映射/失败标志 | 0 / 0 |
+| `ppu_card_retired_pages_{single,double}_bit` | 退役页 | 0 |
+| `ppu_card_clocks_throttle{reason}` | 8 种 throttle 原因逐条 0/1 | 空载卡仅 `idle=1` |
+| `ppu_mig_instance_count{index}` / `ppu_mig_instance_info{card,profile,uuid,device}` | **MIG 实例维度（官方没有）** | 2 卡×2 实例 |
+| `ppu_layout_device_info{device,card,numa,spec,gi}` | 节点设备布局（annotator 同源） | 18 设备 |
+| `ppu_applied_config_devices{resource}` | 应用配置设备计数 | ppu=14 / ppu-28u.4g48gb=4 |
+| `ppu_device_allocated{device,resource,pod,namespace}` | **pod→设备分配映射** | 2 条（35B MIG + 80B 整卡） |
 
 **部署**（systemd 常驻，`ppu-smi-exporter.service`）：
 
@@ -934,7 +946,7 @@ After=network-online.target
 # clean env 下为 N/A（810E 实锤），必须带 LD_LIBRARY_PATH
 Environment="LD_LIBRARY_PATH=/opt/cpn/pccl/lib:/opt/pg1/CUDA_SDK/lib64:/opt/pg1/lib:/opt/pg1/sailSHMEM/lib:"
 WorkingDirectory=/root/ppu-test
-ExecStart=/usr/bin/python3 /root/ppu-test/ppu-smi-exporter.py --port 9402 --ttl 15
+ExecStart=/usr/bin/python3 /root/ppu-test/ppu-smi-exporter.py --port 9402 --ttl 15 --slow-ttl 60
 Restart=always
 RestartSec=10
 
@@ -949,13 +961,25 @@ curl -s localhost:9402/healthz                 # ok
 curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
 ```
 
-**810E 实测记录**：16 卡全出、MIG 4 实例结构正确、TTL 缓存
-（20s 内 3 次 scrape 恰 2 次采集）、MIG 卡 util 正确缺省、
-`LD_LIBRARY_PATH` 缺失时仅版本标签降级 N/A（功能采集不受影响）。
+**参数**：`--port 9402`、`--ttl 15`（快变层）、`--slow-ttl 60`
+（慢变+分配层）、`--ppu-smi`（默认 `/opt/pg1/ppu-smi/bin/ppu-smi`）、
+`--kubeconfig`（默认 `/etc/kubernetes/admin.conf`，置空禁用分配层）、
+`--node-name`（默认自动检测第一个 node）。分配层依赖 PATH 里的
+`kubectl`——纯监控节点无 kubectl 时自动降级（仅硬件指标，无
+layout/allocated，`ppu_up` 不受影响）。
+
+**810E 实测记录**（v1：2026-12-14；v2：2026-12-21）：
+16 卡全出；v2 首次快变+慢变采集 <2s 完成（-q 全卡实测远快于预期）；
+UUID 关联 16/16（mem_clock 1800 全卡正确挂载）；MIG 卡
+util/memory_used 语义如上表；80B 加载卡（P15）实测
+`memory_used=90723MiB / mem_util=92%`；throttle 130 条
+（16 卡×8 reason，空载全 `idle=1`）；分配层 2 条映射与
+checkpoint 一致。v1 备份留于 `ppu-smi-exporter.py.v1`。
 
 **对接**：Prometheus/ARMS 抓取 `node_ip:9402/metrics`；
 与 §A.4 manager 协同——manager 切分后 exporter 无需重启
 （ppu-smi 子进程按需拉起，结构变化下个 TTL 周期自动反映）。
+慢变层 60s 粒度足够（ECC/重映射/布局均为分钟级变化）。
 
 ## A.6 PPU Pod 容器内设备访问 + 大模型部署（810E 实测 2026-12-16）
 
@@ -1516,13 +1540,15 @@ nerdctl run -d --name ppu-official-probe --privileged --network host \
 数值有效性：810E 上 shim 翻译正确（modelName/UUID/驱动版本与
 ppu-smi 一致，温度/功耗合理）；空载卡 util=0/fb=0 符合预期。
 
-**自研 exporter 单套路线结论（推荐）**：`ppu-smi -q` 字段面可覆盖
-官方 31 族中 ~28 族，且额外提供官方没有的 PCIe Tx/Rx 吞吐、DRAM
-ECC 计数（Volatile/Aggregate）、Retired Pages、Clocks Throttle
-Reasons、Power Limit 全表、显存温度阈值。**唯一缺口**是容器分配
-维度（官方走 DCGM+ecs/k8s API），自研可读 node annotation
-（annotator 已写 `hami.io/ppu-devices-allocated`，同源数据）补齐。
-**建议扩展 A.5 exporter 至完整指标族后替代官方，单套部署**（:9402），
-MIG 维度继续独有；扩展前两者可并存（9400/9402 不冲突）。
+**自研 exporter 单套路线结论（已落地 2026-12-21）**：A.5 v2
+扩展实测通过（605 行/33 族，见 §A.5）——覆盖官方 31 族中 ~28
+族（NVLINK 带宽 810E 无此硬件、XID 暴露面由 throttle/ECC 替代、
+ENC/DEC util 驱动未暴露），额外提供官方没有的 PCIe Tx/Rx 吞吐、
+DRAM ECC 四元组、Retired Pages、Throttle Reasons 全表、
+Power Limit、**MIG 实例维度**；容器分配维度经
+`ppu_device_allocated{device,resource,pod,namespace}` 补齐
+（pod annotation 同源）。**生产用自研单套（:9402），官方
+probe（:9400）仅留对照**；官方三坑（SONAME patch 等）不再
+是生产路径的必修课。
 
 

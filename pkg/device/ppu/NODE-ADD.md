@@ -188,6 +188,8 @@ install -m 644 ppu-mig-device-plugin.service /etc/systemd/system/
 
 # 3) ppu-smi-exporter（可选，监控 :9402）
 #    注意 unit 里 LD_LIBRARY_PATH（版本标签采集依赖，见 DEPLOY §A.5）
+#    v2：分配层指标（layout/allocated）需 PATH 有 kubectl + 可读
+#    /etc/kubernetes/admin.conf；缺失时自动降级仅硬件指标（ppu_up 不受影响）
 
 systemctl daemon-reload
 systemctl enable --now ppu-mig-device-plugin ppu-cgroup-allow
@@ -209,6 +211,8 @@ journalctl -u ppu-mig-device-plugin -n 5 | grep serving   # 上报日志
 kubectl describe node <node2> | grep -A4 Allocatable
 # 期望含：alibabacloud.com/ppu 与 ppu-28u.4g48gb（与节点 MIG 布局一致）
 curl -s http://<node2-ip>:9402/metrics | grep ppu_up      # exporter（可选）
+# v2 验证（33 族）：grep -c '^# HELP' 期望 33；
+# grep ppu_device_allocated 期望已有 pod 的设备映射行
 ```
 
 ## D. 资产拉取（跑大模型才需要）
