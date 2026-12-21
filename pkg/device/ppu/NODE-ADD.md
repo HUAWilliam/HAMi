@@ -204,6 +204,17 @@ systemctl disable --now ppu-mig-manager 2>/dev/null || true
 kubectl label node <node2> alibabacloud.com/ppu-mig-config-profile=baseline
 ```
 
+**可观测性 label（强烈建议随节点加入时打）**：整卡显存记账读
+`aliyun.accelerator/ppu_mem`（阿里云 ECS 自动打，自建物理机没有；
+缺失仅影响整卡 `hami_*_memory_*` 指标，不影响调度与 MIG）：
+
+```bash
+# PPU-ZW810E（96GB HBM）：
+kubectl label node <node2> aliyun.accelerator/ppu_mem=98304MiB --overwrite
+# 忘打后补的生效方式见 DEPLOY.md §A.7 坑 2（须重启 plugin 触发重注册，
+# 且补打前已调度的整卡 pod 需重新调度才携带显存份额）
+```
+
 **验证**：
 
 ```bash
@@ -213,6 +224,8 @@ kubectl describe node <node2> | grep -A4 Allocatable
 curl -s http://<node2-ip>:9402/metrics | grep ppu_up      # exporter（可选）
 # v2 验证（33 族）：grep -c '^# HELP' 期望 33；
 # grep ppu_device_allocated 期望已有 pod 的设备映射行
+# 分配视图（scheduler :9395，见 DEPLOY.md §A.7）：
+# hami_gpu_memory_limit_bytes{device_type="ppu"} 期望 98304MiB 换算字节数（label 已打）
 ```
 
 ## D. 资产拉取（跑大模型才需要）

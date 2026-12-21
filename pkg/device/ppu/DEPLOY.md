@@ -1157,6 +1157,82 @@ CVD 绑定已够用**（目录内他实例 cap 可见但 CVD 不绑不读）。
 厂商精确方式下均复现（见 A.6.1 堵点结论第三轮复测）。
 
 
+## A.7 可观测性：对接 HAMi 官方指标族（810E 实测 2026-12-21）
+
+> 对齐官方口径（project-hami.io "可观测性"）：**分配视图**
+> （scheduler `:9395`，NodePort/svc `:31993`）+ **使用视图**
+> （节点 exporter，即 §A.5——等价于官方文档里 "DCGM Exporter
+> 补物理计数器" 的角色）。PPU 无 HAMi-Core（裸设备直通+MIG
+> 硬隔离），使用视图的 per-container 指标（`hami_vgpu_*_used_*`）
+> 天然不适用；独占模式下容器↔设备 1:1，分配视图+exporter
+> 设备级指标已覆盖可观测需求。
+
+### 分配视图接入机制（无需 register annotation）
+
+PPU 后端与其他 13 种硬件路径不同：**不读**
+`hami.io/node-<type>-register` annotation，而是
+`GetNodeDevices` 直接解码 `node.Status.Allocatable`（k8s 标准
+device plugin 资源上报）+ layout annotation（卡归属/NUMA）。
+容量档案天然同步，register annotation 这层**不需要部署**。
+
+**本次补齐的份额记账**（此前 annotation 第 3/4 段为 `0,0`，
+官方指标族全部显示未分配）：
+
+| 改动（`pkg/device/ppu/device.go`） | 作用 |
+|---|---|
+| `GetNodeDevices` 填 `Devcore: 100` | `hami_gpu_core_limit_ratio=100`（独占算力百分比，nvidia Totalcore=100 同款约定） |
+| `Fit` 输出 `Usedmem/Usedcores`（=设备全量） | annotation 变 `...,49152,100`；`hami_vgpu_memory_allocated_bytes`/`core_allocated_ratio` 非零 |
+| `AddResourceUsage` 累加 `Usedmem/Usedcores` | `hami_gpu_memory_allocated_bytes`/`shared_count`/`allocated_ratio` 非零（15s register 周期叠加） |
+
+### 整卡显存依赖 node label（810E 物理机必打）
+
+整卡 `Devmem` 读 `aliyun.accelerator/ppu_mem` label（阿里云
+ECS 环境自动打，物理机没有）：
+
+```bash
+kubectl label node <node> aliyun.accelerator/ppu_mem=98304MiB --overwrite
+```
+
+**两个坑（实测）**：
+1. label 缺失时整卡 `memory_limit/allocated_bytes=0`（MIG 不受
+   影响，spec 名自带显存）；MIG pod 的 `vgpu_memory_allocated`
+   正常而整卡 pod 为 0 即此因。
+2. `CheckHealth` 的重注册 fingerprint 只含 allocatable +
+   `layout@updatedAt`，**不含 label**——而 annotator 在布局
+   未变时**跳过 patch**（UpdatedAt 冻结），所以补打 label 后
+   等待是无效的；**重启 plugin 触发 allocatable 变化**（实测
+   45s 内生效，`systemctl restart ppu-mig-device-plugin`，运行
+   中 pod 不受影响）；此后调度的 pod 才携带全量份额（旧
+   annotation 不自愈，需重新调度）。
+
+### 验收（810E 实测输出）
+
+```text
+# 容器级（pod 调度后立即可见）
+hami_vgpu_memory_allocated_bytes{device_uuid="...-ppu-28u.4g48gb-1",pod="qwen4-35b-..."} 5.1539607552e+10
+hami_vgpu_core_allocated_ratio{...} 100
+# 设备级（下一个 15s register 周期后）
+hami_gpu_memory_limit_bytes{device_type="ppu-28u.4g48gb",...} 5.1539607552e+10
+hami_gpu_core_limit_ratio{device_type="ppu"} 100
+hami_gpu_shared_count{...} 1    hami_node_gpu_memory_allocated_ratio{...} 1
+# 释放（pod 删除后 1-2 个周期回落为 0）
+```
+
+设备级指标有 ~15-30s 滞后（register 周期叠加），容器级即时。
+
+### 抓取与面板
+
+- **scheduler**：svc `hami-scheduler:31993`（ClusterIP 实测可达；
+  本机 NodePort 31993 实测 refused——单节点 kube-proxy 转发
+  问题，外部抓取建议 port-forward 或修 NodePort）；
+- **exporter**（使用视图/硬件维度）：`node_ip:9402/metrics`
+  （§A.5 v2，33 族）；
+- Grafana 导入 HAMi 官方 dashboard（PromQL 以 `hami_` 指标为
+  查询，PPU 设备经 `device_type="ppu*"` 过滤自然出现）；
+  HAMi WebUI 同批指标；
+- 旧格式 pod（份额 `0,0`，本修复之前调度）在重新调度前显示
+  未分配——`hami_gpu_shared_count` 仍正确（Used 计数独立于份额）。
+
 # 附录 B：离线/受限环境准备
 
 1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与

@@ -418,6 +418,8 @@ func Test_GetNodeDevices(t *testing.T) {
 			assert.Equal(t, info.ID, fmt.Sprintf("node1-ppu-%d", i))
 			assert.Equal(t, info.Type, "ppu")
 			assert.Equal(t, info.Devmem, int64(98304))
+			// 独占算力百分比全量：hami_gpu_core_limit_ratio 读取 Devcore。
+			assert.Equal(t, info.Devcore, int64(100))
 			assert.Equal(t, info.Count, int64(1))
 			assert.Equal(t, info.Index, uint(i))
 			assert.Equal(t, info.Health, true)
@@ -604,6 +606,9 @@ func Test_Fit(t *testing.T) {
 			Count:  1,
 			Type:   "ppu-1u.2g24gb",
 			Health: health,
+			// 独占分配按设备全量记账：Fit 输出的 Usedmem/Usedcores 源自这里。
+			Totalmem:  24576,
+			Totalcore: 100,
 		}
 	}
 
@@ -623,6 +628,10 @@ func Test_Fit(t *testing.T) {
 		assert.Equal(t, result[PPUDevice][0].UUID, "node1-ppu-1u.2g24gb-1")
 		assert.Equal(t, result[PPUDevice][0].Idx, 2)
 		assert.Equal(t, result[PPUDevice][0].Type, "ppu-1u.2g24gb")
+		// 独占分配携带设备全量份额：annotation 第 3/4 段，恢复后供
+		// hami_gpu_memory_allocated_bytes / core_allocated_ratio 记账。
+		assert.Equal(t, result[PPUDevice][0].Usedmem, int64(24576))
+		assert.Equal(t, result[PPUDevice][0].Usedcores, int64(100))
 	})
 
 	t.Run("a request whose type is a spec is honored directly", func(t *testing.T) {
@@ -767,8 +776,18 @@ func Test_PatchAnnotations(t *testing.T) {
 func Test_AddResourceUsage(t *testing.T) {
 	dev := newTestDevices(t)
 	usage := &device.DeviceUsage{ID: "node1-ppu-0", Count: 1}
-	ctr := &device.ContainerDevice{UUID: "node1-ppu-0"}
+	ctr := &device.ContainerDevice{UUID: "node1-ppu-0", Usedmem: 98304, Usedcores: 100}
 	err := dev.AddResourceUsage(&corev1.Pod{}, usage, ctr)
 	assert.NilError(t, err)
 	assert.Equal(t, usage.Used, int64(1))
+	// 份额累加与 nvidia 对齐：分配视图指标从 DeviceUsage 读取。
+	assert.Equal(t, usage.Usedmem, int64(98304))
+	assert.Equal(t, usage.Usedcores, int64(100))
+
+	// 旧格式 annotation（份额 0，修复前的在册 pod）仍可记账，只是值为 0。
+	legacy := &device.DeviceUsage{ID: "node1-ppu-1", Count: 1}
+	err = dev.AddResourceUsage(&corev1.Pod{}, legacy, &device.ContainerDevice{UUID: "node1-ppu-1"})
+	assert.NilError(t, err)
+	assert.Equal(t, legacy.Used, int64(1))
+	assert.Equal(t, legacy.Usedmem, int64(0))
 }

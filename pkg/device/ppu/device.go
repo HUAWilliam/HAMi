@@ -407,10 +407,13 @@ func (dev *PPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, erro
 		group := make([]*device.DeviceInfo, 0, entry.count)
 		for i := int64(0); i < entry.count; i++ {
 			info := &device.DeviceInfo{
-				ID:           fmt.Sprintf("%s-%s-%d", n.Name, entry.spec, i),
-				Index:        index,
-				Count:        1,
-				Devmem:       devmem,
+				ID:     fmt.Sprintf("%s-%s-%d", n.Name, entry.spec, i),
+				Index:  index,
+				Count:  1,
+				Devmem: devmem,
+				// 独占设备的算力百分比全量（nvidia Totalcore=100 同款约定）：
+				// 供 hami_gpu_core_limit/allocated_ratio 与配额记账使用。
+				Devcore:      100,
 				Type:         entry.spec,
 				Numa:         0,
 				Health:       true,
@@ -558,6 +561,10 @@ func (dev *PPUDevices) PolicyNeutralScore() {}
 
 func (dev *PPUDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
+	// 份额累加与 nvidia 对齐：metrics 从 DeviceUsage.Usedmem/Usedcores
+	// 读取分配视图（hami_gpu_memory_allocated_bytes / core_allocated_ratio）。
+	n.Usedmem += ctr.Usedmem
+	n.Usedcores += ctr.Usedcores
 	return nil
 }
 
@@ -655,6 +662,12 @@ func (dev *PPUDevices) Fit(devices []*device.DeviceUsage, request device.Contain
 			Idx:  int(c.usage.Index),
 			UUID: c.usage.ID,
 			Type: spec,
+			// 独占分配按设备全量记账，落到 annotation 第 3/4 段
+			// （UUID,Type,Usedmem,Usedcores），恢复后供
+			// hami_gpu_memory_allocated_bytes / hami_vgpu_memory_allocated_bytes
+			// 与配额记账使用；0 值会让官方指标族全部显示未分配。
+			Usedmem:   c.usage.Totalmem,
+			Usedcores: c.usage.Totalcore,
 		}
 		if c.card >= 0 {
 			cd.CustomInfo = map[string]any{CustomInfoCard: c.card}
