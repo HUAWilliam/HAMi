@@ -270,6 +270,9 @@ ossutil cp -r oss://jefft/modelsTest/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
 | Pod `Completed` + umd `HW under unreliable state` / `hggcErrorDevicesUnavailable` | PCCL 死锁进程被 `pkill -9` 强杀，实例 context + 硬件状态残留（§C.11） | 删 Pod 重试调度到干净实例；根治走 A.3 recreate-mig 或重启；**预防：死锁进程用容器级 stop，禁 pkill -9** |
 | 卡 `ppu-smi -r` 报 active processes 但 Processes=None | 驱动 context 内部计数残留（§C.9/§C.11），reset 被挡死循环 | 实例级重建（A.3 recreate-mig）或整机重启 |
 | nerdctl 手工容器清理误杀 k8s 业务 Pod（exit 137） | `nerdctl ps` 列出全部容器含 k8s，按镜像 grep 未排除（§C.12） | 清理命令必须 `grep -v 'k8s://'`；受害 Never Pod 需 delete + re-apply |
+| 重启后 MIG Pod 调度成功但容器报 `No accelerator` / `Failed to infer device type` | plugin systemd 自启**早于 MIG 重建**，只注册整卡资源，MIG 资源不会动态注册（§C.10 ③） | MIG 重建后**必须 `systemctl restart ppu-mig-device-plugin`**；核对 serving 日志含 `ppu-28u.4g48gb (4 devices)` |
+| 疑似"注入失败"：pod spec 里无 CUDA_VISIBLE_DEVICES/设备挂载 | kubelet 的 device plugin 注入在 **CRI 层**，pod spec 永远是裸的（§C.10 排障铁律） | `kubectl exec <pod> -- env \| grep VISIBLE` 验证；或读 kubelet checkpoint 的 `AllocResp` |
+| 官方 ack-ppu-exporter 报 `libdcgm.so.4 not found` | dcgm-shim 文件名 .so.4 但 SONAME=libdcgm.so.3，ldconfig 不收录 | sed 等长 patch 副本 + cp 进 `/usr/lib/x86_64-linux-gnu` + ldconfig（§C.13 三坑）；或直接用自研 exporter |
 
 ---
 

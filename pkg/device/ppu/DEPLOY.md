@@ -1331,22 +1331,38 @@ later ... Process[pg-exporter]`；用户态报错为误导性的
 systemctl stop gpu_exporter
 ```
 
-**② 重建 MIG（短名 `<profile>:<placement>`，跨重启稳定）**
+**② 重建 MIG（enable 时驱动自动应用默认布局，实测 2026-12-21）**
 
 ```bash
-ppu-smi -mig 1 -i 0 && sleep 2
-ppu-smi mig -cgi 4g48gb:0 -C -i 0    # GI0
-ppu-smi mig -cgi 4g48gb:4 -C -i 0    # GI4
-# PPU1 同理（-i 1）
-ppu-smi -L | grep -c MIG             # 应 4
+ppu-smi -i 0 -mig 1 && ppu-smi -i 1 -mig 1   # enable + 自动布局
+sleep 3
+ppu-smi mig -lgi -i 0                         # 核对：2x 4g48gb (GI0/GI4)
 ```
 
-**③ 等插件上报（10s 枚举间隔）后核对 allocatable**
+810E 的 `-mig 1` enable 时驱动**自动应用 2×4g48gb 默认布局**（GI0=0:4、
+GI4=4:4），一般无需 `-cgi` 手动创建（布局已存在时 `-cgi` 报 `Can't find
+target GPU instance profile match parameter`）。仅非默认布局才需 `-cgi`。
+Profile ID 本轮实测未漂移（=5，与重启前一致），但**切分命令仍用短名
+勿用 Profile ID**（漂移发生过：另一轮重启后=5→9）。
+注意 `ppu-smi` 主视图末列 `Default` 与 MIG 状态无关，判断 MIG 一律用
+`ppu-smi mig -lgi`。
+
+**③ 重启 device plugin（必须，2026-12-21 实测新增步骤）**
+
+plugin 由 systemd 随机自启，**早于 MIG 重建**——启动时只注册整卡资源
+`alibabacloud.com/ppu`（16 devices），**MIG 资源（ppu-28u.4g48gb）不会
+动态注册**。不重启 plugin 则 MIG Pod 经 HAMi 调度成功但 kubelet 侧无
+设备可分配，容器内 sglang/vllm 报 `No accelerator / Failed to infer
+device type`（第一代 Pod 实测失败路径）：
 
 ```bash
-sleep 15
+systemctl restart ppu-mig-device-plugin
+sleep 15   # 10s 枚举间隔
+journalctl -u ppu-mig-device-plugin --since "-40s" | grep serving
+# 预期：serving alibabacloud.com/ppu-28u.4g48gb (4 devices)
+#        serving alibabacloud.com/ppu (14 devices)
 kubectl get node <node> -o jsonpath='{.status.allocatable}'
-# 预期 alibabacloud.com/ppu=14 + ppu-28u.4g48gb=4
+# 预期 ppu=14 + ppu-28u.4g48gb=4
 ```
 
 **④ recreate 全部 PPU Pod（`UnexpectedAdmissionError` 是终态）**
@@ -1374,6 +1390,29 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<port>/v1/models
 驱动加载）→ MIG 重建 ~1 分钟 → 35B（35.73GiB 权重）就绪
 ~10 分钟 → 80B（46GiB 权重）就绪 ~12 分钟。全程 35B/80B 服务
 中断约 50 分钟（含排障时间；纯执行约 25 分钟）。
+
+**实测恢复时序**（2026-12-21 第二轮，SOP 修正版）：12:58 reboot →
+15:16 MIG enable 自动布局（~1 分钟）→ 15:30 restart plugin →
+15:39 35B ready（:8868，P0-GI4）→ 15:44 80B ready（:8000，P15）。
+纯执行 **~30 分钟**（其中排障 25 分钟为第一代 Pod 未注入教训；
+按本 SOP 顺序执行可 <15 分钟）。
+
+**排障铁律（2026-12-21 新增，防误判）**
+
+1. **kubelet 的 device plugin 注入发生在 CRI 层**——`kubectl get
+   pod -o json` **永远看不到**注入的 env/mounts（pod spec 是裸的）。
+   验证注入必须 exec 进容器：`kubectl exec <pod> -- env | grep
+   VISIBLE`（预期 `CUDA_VISIBLE_DEVICES=MIG-<uuid>` +
+   `PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>`）。
+2. **kubelet checkpoint 的正确读法**：
+   `/var/lib/kubelet/device-plugins/kubelet_internal_checkpoint` 中
+   `PodDeviceEntries[].DeviceIDs` 是 `{"-1": ["ppu0-gi4-ci0"]}` 结构
+   （dict），`AllocResp`（base64）存 plugin 的完整注入响应——分配
+   是否发生看这里，别看 pod spec。
+3. **HAMi extender 的 bind 只写 annotation**（`bind-phase:
+   allocating→allocated`），不做 spec 注入；annotation 卡在
+   allocating 且容器在跑，多为 kubelet 侧设备分配链问题（如 ③
+   的 plugin 未注册 MIG 资源）。
 
 ### C.11 PCCL 死锁进程强杀与实例不可用排障（2026-12-17 实锤）
 
@@ -1420,5 +1459,70 @@ nerdctl ps -a | grep <目标镜像> | grep -v 'k8s://' | awk '{print $1}' | xarg
 **附带**：`restartPolicy` 记得按业务定——生产常驻服务用
 `Always`（误杀后 kubelet 自动拉起，本轮 35B/80B 若是 Always 则
 只需等恢复）；`Never` 适合排障/一次性任务。
+
+### C.13 官方 ack-ppu-exporter 810E 部署实录与指标对比（2026-12-21 实测）
+
+官方镜像 `registry-cn-wulanchabu.ack.aliyuncs.com/acs/gpu-prometheus-exporter-ppu:ppu-v4.5.3-*`
+（匿名可拉）。文档仅标 M890P，**810E 实测可跑**，但需跨过三坑：
+
+**坑 1：SONAME 不匹配（致命）**。厂商 dcgm-shim 文件名为
+`libdcgm.so.4`（/opt/dcgm-shim/），但内部 `SONAME=libdcgm.so.3`。
+exporter 启动时按 SONAME 查 ldconfig cache（二进制 strings 实锤
+检查逻辑），cache 里永远只有 `libdcgm.so.3` 条目 → 启动即报
+`the libdcgm.so.4 library was not found`。**修复**：两字符串等长，
+sed 二进制替换 patch 副本（不动厂商原件）：
+
+```bash
+cp /opt/dcgm-shim/libdcgm.so.4 /root/ppu-test/libdcgm-patched.so.4
+sed -i 's/libdcgm\.so\.3/libdcgm.so.4/g' /root/ppu-test/libdcgm-patched.so.4
+readelf -d /root/ppu-test/libdcgm-patched.so.4 | grep -i soname  # 验证
+```
+
+**坑 2：SDK 路径**。entrypoint 硬编码 `source
+/opt/PPU_SDK/envsetup.sh`，810E 的 SDK 在 `/opt/pg1` → 挂载对齐
+`-v /opt/pg1:/opt/PPU_SDK:ro`。
+
+**坑 3：库收录方式**。容器是 Ubuntu 24.04（库路径
+`/usr/lib/x86_64-linux-gnu`，非 /usr/lib64）；单文件 bind mount
+和跨路径 symlink 均**不生效**（ldconfig 不收），必须**复制真实
+文件 + ldconfig**。探测容器（自定义 entrypoint）：
+
+```bash
+nerdctl run -d --name ppu-official-probe --privileged --network host \
+  -v /opt/pg1:/opt/PPU_SDK:ro \
+  -v /root/ppu-test/libdcgm-patched.so.4:/opt/libdcgm-patched.so.4:ro \
+  --entrypoint bash $IMG -c '
+    cp /opt/libdcgm-patched.so.4 /usr/lib/x86_64-linux-gnu/libdcgm.so.4
+    ldconfig
+    exec /usr/local/dcgm/ppu-amperf-exporter-entrypoint.sh'
+# 起来后 :9400/metrics
+```
+
+**指标对比**（16 卡实测：官方 533 行/31 族 vs 自研 123 行/10 族）：
+
+| 维度 | 官方 | 自研（A.5） |
+| --- | --- | --- |
+| 利用率 | PPU/MEM/DEC/ENC | PPU |
+| 显存 | TOTAL/USED/FREE/ALLOCATED | TOTAL/USED |
+| 温度 | PPU + Memory | PPU |
+| 功耗 | ✓ | ✓ |
+| 时钟 | SM + MEM | ✗ |
+| PCIe | Link Width | ✗ |
+| NVLINK/ECC/XID | 带宽/行重映射/XID | ✗ |
+| **MIG 实例维度** | **✗（完全没有）** | **✓（instance_count/info）** |
+| 容器分配维度 | ✓（ecs/k8s pod 映射） | ✗ |
+| 部署成本 | 三坑（SONAME patch 等） | 单 python 文件 |
+
+数值有效性：810E 上 shim 翻译正确（modelName/UUID/驱动版本与
+ppu-smi 一致，温度/功耗合理）；空载卡 util=0/fb=0 符合预期。
+
+**自研 exporter 单套路线结论（推荐）**：`ppu-smi -q` 字段面可覆盖
+官方 31 族中 ~28 族，且额外提供官方没有的 PCIe Tx/Rx 吞吐、DRAM
+ECC 计数（Volatile/Aggregate）、Retired Pages、Clocks Throttle
+Reasons、Power Limit 全表、显存温度阈值。**唯一缺口**是容器分配
+维度（官方走 DCGM+ecs/k8s API），自研可读 node annotation
+（annotator 已写 `hami.io/ppu-devices-allocated`，同源数据）补齐。
+**建议扩展 A.5 exporter 至完整指标族后替代官方，单套部署**（:9402），
+MIG 维度继续独有；扩展前两者可并存（9400/9402 不冲突）。
 
 
