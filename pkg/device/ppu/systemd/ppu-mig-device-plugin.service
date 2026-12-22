@@ -1,0 +1,13 @@
+[Unit]
+Description=Alibaba PPU (ZW810E) MIG Device Plugin
+After=network.target kubelet.service
+
+[Service]
+# --report-whole-cards: 接管模式（整卡 + MIG 全量上报，MIG 已切卡自动
+# 从整卡清单剔除），810E 必开，替代官方插件（DEPLOY.md §2.4）。
+ExecStart=/usr/local/bin/ppu-mig-device-plugin --enumerate-interval=10s --report-whole-cards
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
