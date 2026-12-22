@@ -333,7 +333,18 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
   MIG，布局选择）；exporter 31 族（applied 族需 manager DS，未
   部署不出现属正常）；`ppu-smi mig -lci` 每 10s 报 exit 6（无
   MIG 实例的预期路径，噪音不阻塞）；
-- E.3/E.4/E.5 待跑（qwen 双副本/跨机 pp 需先拉资产 D 节）。
+- **E.3 多副本 Deployment**（2026-12-22，14 副本 ppu:1 pause
+  pod 并发创建，完整等待版）：
+  - **binpack 溢出语义 ✓**：最终 13 副本填满 810E 全部空闲
+    整卡（allocatable 14 − 80B 占 1 = 13）+ 1 副本溢出 node2，
+    无 Pending、无双占（每 pod 唯一设备 UUID）、无超卖；
+  - **并发绑定串行化（生产行为预期）**：HAMi 节点锁（bind
+    后锁 30s 防双占竞态）——14 副本并发创建时 28 次
+    `BindingFailed: node lock contention`，全 Ready 412s
+    ≈ N×30s 串行绑定；**批量扩容就绪时间按 N×30s 预估**，
+    串行创建（逐个 apply/滚动）不受影响；
+  - 释放回落 ✓（delete 后 scheduler 记账 0 残留）；
+- E.4/E.5 待跑（qwen 双副本/跨机 pp 需先拉资产 D 节）。
 
 **E.5 跨机 pp 注意**（vllm 双机 pipeline parallel 等）：
 
@@ -377,6 +388,7 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | worker 节点 plugin 无 layout 注解 / exporter 无分配层 | 无 `admin.conf`（kubeadm 只在 control-plane 生成），unit 默认 kubeconfig 不存在 → annotator=nil 静默降级 | C.0 受限 SA kubeconfig（`ppu-node-rbac.yaml`）→ unit 带 `--kubeconfig /etc/kubernetes/ppu-node.conf` |
 | exporter 报他节点 pod（Prometheus 双计） | v2 分配层拉全集群 pod 无节点过滤 | 升 v2.1（`--field-selector spec.nodeName`，`--node-name` 默认 hostname） |
 | 受限 SA exporter 仍无 layout/applied 族 | ClusterRole 漏 `nodes list` → `get nodes -o name`（node_name 自动检测）403 静默失败 | RBAC 补 `list` verb（v2.1 起 `--node-name` 默认 hostname 不再依赖该调用） |
+| 批量并发创建 N 副本就绪慢（~30s/个），`BindingFailed: node lock contention` 刷屏 | HAMi 节点锁设计：bind 后节点锁 30s 防并发双占，同节点绑定串行化 | **非故障**：等 N×30s；急用分批创建或临时 `hami.io/node-scheduler-policy: spread`；勿重启 scheduler（会丢锁重赛） |
 
 ---
 
