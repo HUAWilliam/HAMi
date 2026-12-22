@@ -311,11 +311,29 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
   metrics（`hami_vgpu_memory_allocated_bytes{node=<node2>}`=
   1.03e11）✓；exporter v2.1 隔离 ✓（node2 exporter 报本节点
   pod，810E 不报）；
+- **E.2 多节点调度策略矩阵**（2026-12-22，`kubectl logs -c
+  vgpu-scheduler-extender` score/Fit dispatch 日志实锤）：
+  - 节点默认 binpack：810E default score 4.90（2/18 占用）>
+    node2 0.00 → 选最高 → sched-a/b 连续落 810E ✓；
+  - pod 覆盖 `hami.io/node-scheduler-policy: spread` → 选最低
+    → sched-c 落 node2 ✓；
+  - 卡默认 spread：ppu-6/ppu-7 错卡；MIG 双实例跨卡
+    （`-3 + -0`，`Fit dispatch branch="spread" nums=2
+    candidates=3`）✓；
+  - 已切 MIG 卡从整卡候选剔除（810E 整卡 candidates=12 =
+    16 − 2 MIG 卡 − 80B − sched-a）✓；
+  - ScoreNode 碎片感知：单实例/跨卡 spread 恒 0（override
+    =default，设计语义——spread 卡策略下聚合分无区分度，
+    节点选择由使用率 default score 驱动；binpack 卡策略下
+    同卡聚合 +10000 主导）；
+  - **版本对齐注**：集群 hami-scheduler 镜像为 ppu-test
+    （P2.5 build，调度逻辑与 v2.11.0-ppu.1 一致，记账修复
+    d54f40f3 不影响调度决策）；升级正式镜像后建议重跑本矩阵；
 - **已知差异（非阻塞）**：node2 无 `ppu-28u.4g48gb` 资源（未切
   MIG，布局选择）；exporter 31 族（applied 族需 manager DS，未
   部署不出现属正常）；`ppu-smi mig -lci` 每 10s 报 exit 6（无
   MIG 实例的预期路径，噪音不阻塞）；
-- E.2/E.3/E.4/E.5 待跑（qwen 双副本/跨机 pp 需先拉资产 D 节）。
+- E.3/E.4/E.5 待跑（qwen 双副本/跨机 pp 需先拉资产 D 节）。
 
 **E.5 跨机 pp 注意**（vllm 双机 pipeline parallel 等）：
 
@@ -362,7 +380,8 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 
 ---
 
-版本：v1.1（2026-12-22，node2 `3028051601.cloud.j03.a3r301` 双节点
-实测回填：C.0 受限 kubeconfig、E.1 定向调度、exporter v2.1 多机
-隔离、G 节 4 新坑；E.2-E.5 待跑。v1（2026-12-16）基于 810E 单节点
-实测基线编写）。
+版本：v1.2（2026-12-22，E.2 多节点调度策略矩阵完成——binpack/
+spread 覆盖/卡 spread/MIG 剔除/score 日志全实锤；v1.1：node2
+`3028051601.cloud.j03.a3r301` 双节点实测回填：C.0 受限 kubeconfig、
+E.1 定向调度、exporter v2.1 多机隔离、G 节 4 新坑。v1（2026-12-16）
+基于 810E 单节点实测基线编写）。
