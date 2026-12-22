@@ -1233,6 +1233,73 @@ hami_gpu_shared_count{...} 1    hami_node_gpu_memory_allocated_ratio{...} 1
 - 旧格式 pod（份额 `0,0`，本修复之前调度）在重新调度前显示
   未分配——`hami_gpu_shared_count` 仍正确（Used 计数独立于份额）。
 
+
+## A.8 离线交付链：合并源码 → 制品 → 镜像 → helm 离线包（810E 实测 2026-12-22）
+
+> 入口文档 `charts/hami/OFFLINE-INSTALL.md`（面向目标环境运维）；
+> 镜像构建定义 `docker/Dockerfile.offline`；本节记录**构建过程与
+> 810E 实测坑**，供下次发版复现。
+
+### 产物（dist/hami-offline-v2.11.0-ppu.1/，302MB）
+
+| 文件 | 内容 |
+|---|---|
+| `hami_v2.11.0-ppu.1.image.tgz`（242M） | `docker.io/projecthami/hami:v2.11.0-ppu.1`（chart upstream 默认完整名，import 后免 retag） |
+| `hami-2.11.0.tgz`（69K） | 官方 chart 2.11.0 原样（参数化安装） |
+| `values-ppu.yaml` | imageTag + 关 nvidia DS（无 libvgpu） |
+| `bin-amd64.tgz`（61M） | scheduler/vGPUmonitor/remoteGPUmonitor/nvidia-device-plugin（systemd 场景） |
+| `OFFLINE-INSTALL.md` + `SHA256SUMS` | 安装步骤 + 完整性 |
+
+### 构建流程（离线 810E）
+
+```bash
+# 0) 源码：本地 git archive HEAD → scp → 解压（远端非 git 树）
+# 1) 依赖：受限网 goproxy.cn 可达（goproxy.aliyun.com/mirrors 被 DNS 白名单挡），
+#    上游合并引入 7 个新模块（go-nvml/nvlib/nvidia-container-toolkit/
+#    kube-scheduler v0.37.4/ginkgo/gomega），首次构建需联网拉一次
+export GOPROXY=https://goproxy.cn,direct
+# 2) 制品：make all VERSION=v2.11.0-ppu.1 REVISION=<git-short>（远端非 git
+#    树必须显式传 REVISION，否则 rev-parse 失败）
+# 3) 镜像：nerdctl commit 法（见下坑 2）
+# 4) 导出：nerdctl save -o ... docker.io/projecthami/hami:v2.11.0-ppu.1
+# 5) chart：helm package charts/hami（远端 helm 3.16.3）
+```
+
+### 实测坑（离线镜像构建）
+
+1. **官方 Dockerfile 不可用**：多阶段需 golang/cuda-devel base（按
+   digest 拉 docker.io，受限网不可达）+ libvgpu submodule 编译（cuda
+   环境）——离线机走 `make all`（宿主 go）+ nerdctl 组装；
+2. **buildkitd resolve 死锁**：`nerdctl build` 即使 base 本地存在
+   也去 registry-1.docker.io 拉 metadata（i/o timeout）——改用
+   **commit 法**：`run --entrypoint sleep` 起载体 → `cp` tar →
+   `exec` 解压/软链 → `commit --change ENTRYPOINT`；
+3. **nerdctl 三连坑**：exec 是 argv 直传（glob 不展开，`chmod
+   /path/*` 要包 `sh -c`）；cp 一次一个源（多文件先打 tar）；
+   载体自带 ENTRYPOINT 时 `run img sleep N` 的 sleep 是**追加
+   args**，必须 `--entrypoint sleep` 覆盖；
+4. **软链进 /usr/local/bin**：commit 无法设 ENV（change 仅支持
+   CMD/ENTRYPOINT），chart 的裸命令 `scheduler`/`nvidia-device-
+   plugin` 靠载体的默认 PATH——把 /k8s-vgpu/bin 软链到
+   /usr/local/bin 一举两得（官方硬编码路径 `/k8s-vgpu/bin/vgpu-
+   init.sh` 与裸命令都可用）；
+5. **entrypoint.sh 的 `exec "$@"`**：无命令时报 cannot execute 是
+   官方同款行为——k8s 部署时 chart 的 `command:` 覆盖镜像
+   ENTRYPOINT，不经过 entrypoint.sh，无需处理；
+6. **镜像名对齐**：导出前 retag 成 chart 默认完整名
+   `docker.io/projecthami/hami:<tag>`，目标环境 `ctr -n k8s.io
+   images import` 后零操作（pullPolicy IfNotPresent 本地命中）。
+
+### 镜像验证锚点（v2.11.0-ppu.1）
+
+- `scheduler --help` 正常（`kubernetes vgpu scheduler`）；
+- `which scheduler nvidia-device-plugin vGPUmonitor` 全命中
+  /usr/local/bin 软链；
+- ldflags 版本注入：`version.version=v2.11.0-ppu.1 /
+  revision=<git-short>`；
+- 已知边界：无 libvgpu.so（nvidia HAMi-Core 不可用，见
+  OFFLINE-INSTALL.md"已知边界"）。
+
 # 附录 B：离线/受限环境准备
 
 1. **K8s 组件**：`mirrors.aliyun.com` 的 rpm 包与

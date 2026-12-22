@@ -1,0 +1,39 @@
+# HAMi 离线交付镜像（PPU/非 nvidia 场景，无 libvgpu/HAMi-Core）
+#
+# 与官方 docker/Dockerfile 的差异：
+# - 不编译 libvgpu.so（nvidia HAMi-Core 上限流不可用——需 cuda-devel
+#   构建环境；scheduler/webhook/monitor/全部 13 种非 nvidia 硬件插件
+#   不受影响，PPU 场景零影响）；
+# - 多阶段构建的 go build stage 也在宿主机完成（离线机器有 go 工具链
+#   + goproxy.cn），本 Dockerfile 只做布局层：官方 /k8s-vgpu/bin 路径
+#   + PATH，chart 的裸命令（scheduler/nvidia-device-plugin/...）与
+#   /k8s-vgpu/bin/vgpu-init.sh 硬编码路径全部兼容；
+# - base 用本地已有的最小 Ubuntu 载体镜像（BUILD_ARG 可换任意带
+#   /bin/bash 的 base）。
+#
+# 构建前置（离线机）：
+#   1. make all VERSION=<ver> REVISION=<git-short>   # 产出 bin/
+#   2. nerdctl build 需要 buildkitd：/usr/local/bin/buildkitd &（无 systemd unit 时裸跑）
+#
+# 构建：
+#   nerdctl -n k8s.io build -f docker/Dockerfile.offline \
+#     --build-arg BASE_IMAGE=<本地ubuntu载体> \
+#     --build-arg VERSION=<ver> \
+#     -t hami:<ver> .
+#
+# nvidia device plugin 使用方注意：本镜像无 libvgpu.so，部署时必须
+# --set devices.nvidia.enabled=false（vgpu-init.sh 会写空 preload）。
+ARG BASE_IMAGE=hami-scheduler:ppu-test
+FROM ${BASE_IMAGE}
+ARG VERSION
+ARG DEST_DIR=/usr/local/vgpu/
+COPY bin/scheduler bin/vGPUmonitor bin/remoteGPUmonitor bin/nvidia-device-plugin /k8s-vgpu/bin/
+COPY docker/entrypoint.sh docker/vgpu-init.sh /k8s-vgpu/bin/
+RUN chmod +x /k8s-vgpu/bin/*
+ENV PATH="/k8s-vgpu/bin:${PATH}"
+ENV NVIDIA_DISABLE_REQUIRE="true"
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+LABEL version="${VERSION}"
+LABEL org.opencontainers.image.description="HAMi offline build (no libvgpu/HAMi-Core) for PPU heterogeneous clusters"
+ENTRYPOINT ["/bin/bash", "-c", "entrypoint.sh $DEST_DIR"]
