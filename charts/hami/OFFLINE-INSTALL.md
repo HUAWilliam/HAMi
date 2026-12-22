@@ -79,44 +79,73 @@ kubectl get pod ppu-smoke -o jsonpath='{.metadata.annotations.hami\.io/ppu-devic
 
 > 解包 `ppu-node-components-v2.11.0-ppu.1.tgz`，内容：
 > `ppu-mig-device-plugin`（自研设备插件，67MB）、`scripts/`
-> （ppu-smi-exporter.py v2、ppu-mig-planner/manager.py、ppu-mig-ctl.sh、
+> （ppu-smi-exporter.py v2.1、ppu-mig-planner/manager.py、ppu-mig-ctl.sh、
 > ppu-cgroup-allow.sh+.service、DS 化 yaml+deploy 脚本）、`systemd/`
-> （两份 unit 模板）。
+> （unit 模板 + `ppu-node-rbac.yaml`）。
 
 ```bash
 # 0) 解包（任意目录，下文以 /root/ppu-node 为例）
 mkdir -p /root/ppu-node && tar xzf ppu-node-components-v2.11.0-ppu.1.tgz -C /root/ppu-node
 cd /root/ppu-node/node
 
-# 1) 自研设备插件（资源上报 + cgroup 设备放行，接管模式）
+# 1) 受限 kubeconfig（worker 节点无 admin.conf；不要复制 cluster-admin
+#    凭据到业务节点）。control-plane 上执行：
+kubectl apply -f systemd/ppu-node-rbac.yaml
+CA=$(kubectl get secret ppu-node-annotator-token -n kube-system -o jsonpath='{.data.ca\.crt}')
+TOKEN=$(kubectl get secret ppu-node-annotator-token -n kube-system -o jsonpath='{.data.token}' | base64 -d)
+cat > ppu-node.conf <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: ppu-cluster
+  cluster:
+    server: https://<control-plane-ip>:6443
+    certificate-authority-data: ${CA}
+users:
+- name: ppu-node-annotator
+  user:
+    token: ${TOKEN}
+contexts:
+- name: ppu-node-annotator@ppu-cluster
+  context: {cluster: ppu-cluster, user: ppu-node-annotator}
+current-context: ppu-node-annotator@ppu-cluster
+EOF
+# 传到本节点并限权
+install -m 600 ppu-node.conf /etc/kubernetes/ppu-node.conf
+
+# 2) 自研设备插件（资源上报 + cgroup 设备放行 + layout 布局注解）
 install -m 755 ppu-mig-device-plugin /usr/local/bin/
 install -m 644 systemd/ppu-mig-device-plugin.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now ppu-mig-device-plugin
 
-# 2) 监控 exporter（:9402，33 族，含分配层指标）
+# 3) 监控 exporter（:9402，v2.1 多机按节点隔离，只报本节点 pod）
 install -d /usr/local/lib/ppu-mig
 install -m 755 scripts/ppu-smi-exporter.py /usr/local/lib/ppu-mig/
 install -m 644 systemd/ppu-smi-exporter.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now ppu-smi-exporter
 
-# 3) cgroup v1 节点补一个守护（cgroup v2 跳过）
+# 4) cgroup v1 节点补一个守护（cgroup v2 跳过）
 install -m 755 scripts/ppu-cgroup-allow.sh /usr/local/bin/
 install -m 644 scripts/ppu-cgroup-allow.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now ppu-cgroup-allow
 
-# 4) MIG 运维脚本（手动使用，按需；用法见 DEPLOY.md §A.1-A.3）
+# 5) MIG 运维脚本（手动使用，按需；用法见 DEPLOY.md §A.1-A.3）
 #    ppu-mig-planner.py（布局规划）/ ppu-mig-manager.py（自动重切分）
 #    / ppu-mig-ctl.sh（实例级排障重建）/ ppu-mig-ds*.yaml|sh（DS 化）
 
-# 5) 可观测性 label（整卡显存记账，强烈建议随节点加入时打）
+# 6) 可观测性 label（整卡显存记账，强烈建议随节点加入时打；
+#    后补 label 须重启 plugin 触发重注册，DEPLOY.md §A.7）
 kubectl label node <node> aliyun.accelerator/ppu_mem=98304MiB --overwrite
 
 # 验收
-journalctl -u ppu-mig-device-plugin -n 3 | grep serving
+journalctl -u ppu-mig-device-plugin -n 3 | grep -E 'serving|layout annotation'
 #   期望：serving alibabacloud.com/ppu on .../alibabacloud.com-ppu.sock (N devices)
+#         layout annotation updated on node <node>: N device(s), M pair(s)
 kubectl describe node <node> | grep -A4 Allocatable | grep ppu
 #   期望：alibabacloud.com/ppu: N（+已切 MIG 规格）
-curl -s 127.0.0.1:9402/metrics | grep -c '^# HELP'   # 期望 33
+curl -s 127.0.0.1:9402/metrics | grep -c '^# HELP'
+#   期望 ≥31（纯整卡节点无 MIG 时 applied 族不出现属正常；
+#   本节点有 PPU Pod 后 allocated 族出现）
 ```
 
 详细参数与排障见 `pkg/device/ppu/DEPLOY.md`（§2.4 插件 / §A.5

@@ -172,28 +172,70 @@ kubectl get pods -n kube-system -o wide | grep <node2>   # CNI/kube-proxy 就位
 
 ## C. PPU 设备链部署（节点级三件套）
 
-组件从 v3.9.6 包（`scripts/`+`systemd/`）或从 810E
+组件从离线包 `ppu-node-components-v2.11.0-ppu.1.tgz`（含
+`ppu-mig-device-plugin`/`scripts/`/`systemd/`）安装，或从 810E
 `/root/ppu-test/` 拷贝：
+
+**C.0 受限 kubeconfig（worker 节点必做，先于插件启动）**：
+
+> worker 节点 join 后**没有** `/etc/kubernetes/admin.conf`（kubeadm
+> 只在 control-plane 生成），而自研 plugin 的 annotator（layout 布局
+> 注解）与 exporter v2 分配层都要访问 API。**不要复制 admin.conf 到
+> 业务节点**（= cluster-admin 凭据落地）。用受限 SA：
+
+```bash
+# control-plane 上执行（RBAC：nodes get/list/patch + pods get/list
+# + events create，最小集）：
+kubectl apply -f systemd/ppu-node-rbac.yaml
+# 等 TokenRequest 填充（1-2s），组装节点侧 kubeconfig：
+CA=$(kubectl get secret ppu-node-annotator-token -n kube-system \
+     -o jsonpath='{.data.ca\.crt}')
+TOKEN=$(kubectl get secret ppu-node-annotator-token -n kube-system \
+     -o jsonpath='{.data.token}' | base64 -d)
+# 注意：kubeconfig 的 token 字段填 JWT 明文（须 base64 -d），
+#       certificate-authority-data 才是直接填 base64——两个
+#       字段编码规则不同（2026-12-22 实测坑）
+cat > ppu-node.conf <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: ppu-cluster
+  cluster:
+    server: https://<master-ip>:6443
+    certificate-authority-data: ${CA}
+users:
+- name: ppu-node-annotator
+  user:
+    token: ${TOKEN}
+contexts:
+- name: ppu-node-annotator@ppu-cluster
+  context: {cluster: ppu-cluster, user: ppu-node-annotator}
+current-context: ppu-node-annotator@ppu-cluster
+EOF
+# 传到新节点并限权
+install -m 600 ppu-node.conf /etc/kubernetes/ppu-node.conf
+```
 
 ```bash
 # 1) ppu-mig-device-plugin：资源上报 + cgroup 设备放行（内置
-#    --cgroup-allow，默认开；cgroup v1 节点无需再单独部署
-#    ppu-cgroup-allow 守护）
+#    --cgroup-allow，默认开）+ annotator（layout 布局注解）
+#    v2.11.0-ppu.1 起 unit 已带 --kubeconfig
+#    /etc/kubernetes/ppu-node.conf（C.0 产物）
 install -m 755 ppu-mig-device-plugin /usr/local/bin/
-install -m 644 ppu-mig-device-plugin.service /etc/systemd/system/
+install -m 644 systemd/ppu-mig-device-plugin.service /etc/systemd/system/
 
 # 2) 方式一（官方插件）节点才需要：ppu-cgroup-allow 独立守护
-# cp scripts/ppu-cgroup-allow.sh /root/ppu-test/
+# install -m 755 scripts/ppu-cgroup-allow.sh /usr/local/bin/
 # install -m 644 scripts/ppu-cgroup-allow.service /etc/systemd/system/
 
-# 3) ppu-smi-exporter（可选，监控 :9402）
-#    注意 unit 里 LD_LIBRARY_PATH（版本标签采集依赖，见 DEPLOY §A.5）
-#    v2：分配层指标（layout/allocated）需 PATH 有 kubectl + 可读
-#    /etc/kubernetes/admin.conf；缺失时自动降级仅硬件指标（ppu_up 不受影响）
+# 3) ppu-smi-exporter（可选，监控 :9402，v2.1 多机隔离）
+#    unit 同样读 /etc/kubernetes/ppu-node.conf；kubectl 在 PATH
+install -d /usr/local/lib/ppu-mig
+install -m 755 scripts/ppu-smi-exporter.py /usr/local/lib/ppu-mig/
+install -m 644 systemd/ppu-smi-exporter.service /etc/systemd/system/
 
 systemctl daemon-reload
-systemctl enable --now ppu-mig-device-plugin ppu-cgroup-allow
-# exporter 可选：systemctl enable --now ppu-smi-exporter
+systemctl enable --now ppu-mig-device-plugin ppu-smi-exporter
 ```
 
 **manager 防双跑**（DS 化后由 DS 覆盖；本机若有 systemd 版先禁用）：
@@ -252,6 +294,29 @@ ossutil cp -r oss://jefft/modelsTest/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
 | 4 | ConfigMap 档位切换 | node2 独立 label 切 training/baseline | 仅 node2 变更，810E 不受影响 |
 | 5 | 跨机 pp（进阶） | 见下方注意事项 | 先 1-4 全绿再上 |
 
+**定向测试铁律：nodeSelector，禁 nodeName**——HAMi webhook
+`vgpu.hami.io` 硬拒带 `nodeName` 的 PPU Pod（`pod has node
+assigned`，设计使然：nodeName 绕过 extender 打分）。
+
+**E 节实测回填**（2026-12-22，node2=
+`3028051601.cloud.j03.a3r301`，16 整卡裸机无 MIG）：
+
+- **纳管**：kubeadm join 一次过，Ready 无 taint；CNI/kube-proxy
+  DS 自动覆盖 ✓；C.0 受限 kubeconfig + C 节三件套部署后 plugin
+  serving（16 devices）、annotator 写 layout（16 设备 120 拓扑对，
+  纯整卡无 gi）✓；
+- **E.1 变体（定向新节点）**：pause pod + `nodeSelector:
+  kubernetes.io/hostname: <node2>` + `limits ppu: 1` → 6s Running
+  在 node2；annotation `...,ppu,98304,100` ✓；scheduler 容器级
+  metrics（`hami_vgpu_memory_allocated_bytes{node=<node2>}`=
+  1.03e11）✓；exporter v2.1 隔离 ✓（node2 exporter 报本节点
+  pod，810E 不报）；
+- **已知差异（非阻塞）**：node2 无 `ppu-28u.4g48gb` 资源（未切
+  MIG，布局选择）；exporter 31 族（applied 族需 manager DS，未
+  部署不出现属正常）；`ppu-smi mig -lci` 每 10s 报 exit 6（无
+  MIG 实例的预期路径，噪音不阻塞）；
+- E.2/E.3/E.4/E.5 待跑（qwen 双副本/跨机 pp 需先拉资产 D 节）。
+
 **E.5 跨机 pp 注意**（vllm 双机 pipeline parallel 等）：
 
 1. `NCCL_SOCKET_IFNAME=bond0`（**跨机不能 lo**；单机多卡才是 lo
@@ -290,8 +355,14 @@ ossutil cp -r oss://jefft/modelsTest/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
 | 重启后 MIG Pod 调度成功但容器报 `No accelerator` / `Failed to infer device type` | plugin systemd 自启**早于 MIG 重建**，只注册整卡资源，MIG 资源不会动态注册（§C.10 ③） | MIG 重建后**必须 `systemctl restart ppu-mig-device-plugin`**；核对 serving 日志含 `ppu-28u.4g48gb (4 devices)` |
 | 疑似"注入失败"：pod spec 里无 CUDA_VISIBLE_DEVICES/设备挂载 | kubelet 的 device plugin 注入在 **CRI 层**，pod spec 永远是裸的（§C.10 排障铁律） | `kubectl exec <pod> -- env \| grep VISIBLE` 验证；或读 kubelet checkpoint 的 `AllocResp` |
 | 官方 ack-ppu-exporter 报 `libdcgm.so.4 not found` | dcgm-shim 文件名 .so.4 但 SONAME=libdcgm.so.3，ldconfig 不收录 | sed 等长 patch 副本 + cp 进 `/usr/lib/x86_64-linux-gnu` + ldconfig（§C.13 三坑）；或直接用自研 exporter |
+| 定向测试 Pod 被 webhook 拒：`pod has node assigned` | HAMi webhook 拒带 `nodeName` 的 PPU Pod（绕过 extender） | 改 `nodeSelector: kubernetes.io/hostname: <node>`（E 节铁律） |
+| worker 节点 plugin 无 layout 注解 / exporter 无分配层 | 无 `admin.conf`（kubeadm 只在 control-plane 生成），unit 默认 kubeconfig 不存在 → annotator=nil 静默降级 | C.0 受限 SA kubeconfig（`ppu-node-rbac.yaml`）→ unit 带 `--kubeconfig /etc/kubernetes/ppu-node.conf` |
+| exporter 报他节点 pod（Prometheus 双计） | v2 分配层拉全集群 pod 无节点过滤 | 升 v2.1（`--field-selector spec.nodeName`，`--node-name` 默认 hostname） |
+| 受限 SA exporter 仍无 layout/applied 族 | ClusterRole 漏 `nodes list` → `get nodes -o name`（node_name 自动检测）403 静默失败 | RBAC 补 `list` verb（v2.1 起 `--node-name` 默认 hostname 不再依赖该调用） |
 
 ---
 
-版本：v1（2026-12-16，基于 810E 单节点实测基线编写；双节点实测
-数据待补——完成后回填 E 节实测结果与本节版本）。
+版本：v1.1（2026-12-22，node2 `3028051601.cloud.j03.a3r301` 双节点
+实测回填：C.0 受限 kubeconfig、E.1 定向调度、exporter v2.1 多机
+隔离、G 节 4 新坑；E.2-E.5 待跑。v1（2026-12-16）基于 810E 单节点
+实测基线编写）。

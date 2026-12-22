@@ -1,0 +1,59 @@
+# 节点级组件访问 K8s API 的最小 RBAC（worker 节点 systemd 部署用）。
+#
+# 背景：ppu-mig-device-plugin 的 annotator（写 layout 布局注解）与
+# ppu-smi-exporter 的分配层（读 node/pod annotation）都需要访问 API。
+# worker 节点没有 /etc/kubernetes/admin.conf（kubeadm join 不生成），
+# 直接复制 admin.conf 等于把 cluster-admin 放到业务节点——不要这样做。
+# 本清单创建受限 ServiceAccount + 一次性生成 kubeconfig 到节点：
+#
+#   kubectl apply -f ppu-node-rbac.yaml
+#   # 等待 TokenRequest 填充 secret 后组装节点侧 kubeconfig：
+#   CA=$(kubectl get secret ppu-node-annotator-token -n kube-system \
+#        -o jsonpath='{.data.ca\.crt}')
+#   TOKEN=$(kubectl get secret ppu-node-annotator-token -n kube-system \
+#        -o jsonpath='{.data.token}' | base64 -d)   # 注意：kubeconfig 的
+#        # token 字段是 JWT 明文，须 base64 -d（CA 才是直接填 base64）
+#   # server 填 control-plane 地址（与节点 kubelet.conf 一致），
+#   # 写入节点 /etc/kubernetes/ppu-node.conf（600）。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ppu-node-annotator
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ppu-node-annotator
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ppu-node-annotator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ppu-node-annotator
+subjects:
+- kind: ServiceAccount
+  name: ppu-node-annotator
+  namespace: kube-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ppu-node-annotator-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: ppu-node-annotator
+type: kubernetes.io/service-account-token

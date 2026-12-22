@@ -53,6 +53,7 @@ import io
 import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -282,7 +283,13 @@ def parse_allocations(kubectl, kubeconfig, node_name):
                     if "=" in item:
                         res, cnt = item.split("=", 1)
                         applied_config.append((res.strip(), cnt.strip()))
-    pods = kubectl_json(["get", "pods", "-A", "-o", "json"])
+    # 多节点：只读本节点 pod（field-selector），避免跨节点重复计数
+    pods_args = ["get", "pods", "-A", "-o", "json"]
+    if node_name:
+        pods_args = ["get", "pods", "-A",
+                     "--field-selector", "spec.nodeName=" + node_name,
+                     "-o", "json"]
+    pods = kubectl_json(pods_args)
     if pods:
         for pod in pods.get("items", []):
             ann = pod.get("metadata", {}).get("annotations", {})
@@ -531,8 +538,8 @@ def main():
     ap.add_argument("--ppu-smi", default=DEFAULT_PPU_SMI)
     ap.add_argument("--kubeconfig", default=DEFAULT_KUBECONFIG,
                     help="kubeconfig for allocation metrics (empty to disable)")
-    ap.add_argument("--node-name", default="",
-                    help="node name for annotations; empty = auto detect")
+    ap.add_argument("--node-name", default=socket.gethostname().strip(),
+                    help="node name for annotations; empty = auto detect via API")
     args = ap.parse_args()
 
     kubectl = shutil.which("kubectl") if args.kubeconfig else None

@@ -894,7 +894,7 @@ scp hami-scheduler.tar <worker>: && ssh <worker> \
    RBAC 仅 nodes(get/patch) + pods(get/list/delete) +
    configmaps(get)。
 
-## A.5 监控：`ppu-smi-exporter.py`（810E 实测 2026-12-14，v2 扩展 2026-12-21）
+## A.5 监控：`ppu-smi-exporter.py`（810E 实测 2026-12-14，v2 扩展 2026-12-21，v2.1 多机修复 2026-12-22）
 
 > 官方 `ack-ppu-exporter` 在 810E 需 SONAME patch 三坑才能跑（见
 > §C.13），且**无 MIG 实例维度**。v2 已扩展自研 exporter 覆盖官方
@@ -910,7 +910,7 @@ python3.6 兼容），Prometheus 文本格式，`:9402/metrics`。
 |---|---|---|---|
 | 快变 | `--query-ppu` csv（16 字段批量） | 15s | 温度/功耗/util/显存/SM 时钟/PCIe Gen+Width+Tx/Rx |
 | 慢变 | `-q` 全卡解析，**按 PPU UUID 关联** csv 卡 | 60s | MEM 时钟/DRAM ECC（Volatile+Aggregate）/行重映射/退役页/Throttle Reasons |
-| 分配 | `kubectl`（可选，缺失优雅降级） | 60s | node annotation `alibabacloud.com/ppu-mig-layout` + `ppu-mig-applied-config`（自研 plugin annotator 同源）+ 全集群 pod `hami.io/ppu-devices-allocated` |
+| 分配 | `kubectl`（可选，缺失优雅降级） | 60s | node annotation `alibabacloud.com/ppu-mig-layout` + `ppu-mig-applied-config`（自研 plugin annotator 同源）+ **本节点** pod `hami.io/ppu-devices-allocated`（v2.1 起按 `spec.nodeName` 过滤） |
 
 **指标面**（v2 实测 16 卡 = 605 行/33 族）：
 
@@ -964,9 +964,25 @@ curl -s localhost:9402/metrics | grep ppu_up   # ppu_up 1
 **参数**：`--port 9402`、`--ttl 15`（快变层）、`--slow-ttl 60`
 （慢变+分配层）、`--ppu-smi`（默认 `/opt/pg1/ppu-smi/bin/ppu-smi`）、
 `--kubeconfig`（默认 `/etc/kubernetes/admin.conf`，置空禁用分配层）、
-`--node-name`（默认自动检测第一个 node）。分配层依赖 PATH 里的
-`kubectl`——纯监控节点无 kubectl 时自动降级（仅硬件指标，无
-layout/allocated，`ppu_up` 不受影响）。
+`--node-name`（**v2.1 起默认本机 hostname**；显式传入优先）。分配层
+依赖 PATH 里的 `kubectl`——纯监控节点无 kubectl 时自动降级（仅硬件
+指标，无 layout/allocated，`ppu_up` 不受影响）。
+
+**v2.1 多机修复**（2026-12-22 双节点实测发现，单机无感）：
+
+1. **跨节点双计**（bug）：v2 分配层拉全集群 pod，多节点时每个
+   exporter 都报他节点 pod → Prometheus 聚合重复计数。v2.1 起
+   `kubectl get pods -A --field-selector spec.nodeName=<node>` 只读
+   本节点。实测：新节点 pause pod → 新节点 exporter 报
+   `ppu_device_allocated{pod=...}`，810E exporter 不报（隔离 ✓）；
+2. **`--node-name` 自动检测在多节点下会抓错**（`get nodes -o name`
+   取第一个=master），且该调用需要 `nodes list` 权限（受限 SA 易
+   漏给导致静默降级）。v2.1 起默认 hostname（kubeadm 节点名=主机
+   名），显式传参可覆盖；
+3. **worker 节点无 `admin.conf`**：默认 kubeconfig 路径不存在 →
+   分配层直接降级。离线包 unit 已改用受限 SA kubeconfig
+   `/etc/kubernetes/ppu-node.conf`（`systemd/ppu-node-rbac.yaml`
+   一键创建 SA/RBAC，见 OFFLINE-INSTALL.md 节点组件安装节）。
 
 **810E 实测记录**（v1：2026-12-14；v2：2026-12-21）：
 16 卡全出；v2 首次快变+慢变采集 <2s 完成（-q 全卡实测远快于预期）；

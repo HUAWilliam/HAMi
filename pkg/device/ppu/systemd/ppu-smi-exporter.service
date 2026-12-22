@@ -8,7 +8,7 @@ After=network-online.target
 Environment="LD_LIBRARY_PATH=/opt/cpn/pccl/lib:/opt/pg1/CUDA_SDK/lib64:/opt/pg1/lib:/opt/pg1/sailSHMEM/lib:"
 # v2 分配层指标（layout/applied-config/pod allocated）依赖 kubectl +
 # admin.conf；缺失时自动降级为仅硬件指标（ppu_up 不受影响）。
-ExecStart=/usr/bin/python3 /usr/local/lib/ppu-mig/ppu-smi-exporter.py --port 9402 --ttl 15 --slow-ttl 60 --kubeconfig /etc/kubernetes/admin.conf
+ExecStart=/usr/bin/python3 /usr/local/lib/ppu-mig/ppu-smi-exporter.py --port 9402 --ttl 15 --slow-ttl 60 --kubeconfig /etc/kubernetes/ppu-node.conf
 Restart=always
 RestartSec=10
 
