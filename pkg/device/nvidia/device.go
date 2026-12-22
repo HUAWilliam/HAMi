@@ -470,7 +470,9 @@ func (dev *NvidiaGPUDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		}
 	}
 
-	if hasResource {
+	// A count of 0 asks for no GPU, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if hasResource && dev.requestsGPU(ctr) {
 		// Set runtime class name if it is not set by user and the runtime class name is configured
 		if p.Spec.RuntimeClassName == nil && dev.config.RuntimeClassName != "" {
 			p.Spec.RuntimeClassName = &dev.config.RuntimeClassName
@@ -609,6 +611,12 @@ func resourceQuantity(ctr *corev1.Container, name corev1.ResourceName) (resource
 	}
 	qty, ok := ctr.Resources.Requests[name]
 	return qty, ok
+}
+
+// requestsGPU reports whether the container's GPU count is above zero.
+func (dev *NvidiaGPUDevices) requestsGPU(ctr *corev1.Container) bool {
+	count, present := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceCountName))
+	return present && count.Sign() > 0
 }
 
 func resourcePresent(ctr *corev1.Container, name corev1.ResourceName) bool {
@@ -1186,7 +1194,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
 			continue
 		}
-		if dev.Totalcore-dev.Usedcores < coresreq {
+		insufficientCore := dev.Totalcore-dev.Usedcores < coresreq
+		if fits, static := mpsV3StaticSMsFit(pod, dev, allocated); static {
+			insufficientCore = !fits
+		}
+		if insufficientCore {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coresreq)
 			continue
@@ -1390,6 +1402,16 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
+}
+
+// PlacedRequestAnnotations are the MPS v3 request, which mpsV3Fits checks new
+// pods against and the device plugin allocates from.
+func (dev *NvidiaGPUDevices) PlacedRequestAnnotations() []string {
+	return MPSV3RequestAnnotations
+}
+
+func (dev *NvidiaGPUDevices) PlacedRequestLabels() []string {
+	return nil
 }
 
 func (dev *NvidiaGPUDevices) GetResourceNames() device.ResourceNames {

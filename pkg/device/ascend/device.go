@@ -196,6 +196,14 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		return false, nil
 	}
 
+	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
+	// it too. Leave the container and pod as they are: no runtime class, memory,
+	// vNPU mode or template check, since the pod may land on a node without the
+	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
+	if count.IsZero() && !isENPU {
+		return true, nil
+	}
+
 	reqNum := count.Value()
 	if dev.config.CommonWord == Ascend910CType && dev.config.SuperPod && !isENPU {
 		if reqNum == 1 {
@@ -671,6 +679,25 @@ func (dev *Devices) enpuPolicyCompatible(usage *device.DeviceUsage, pod *corev1.
 		}
 	}
 	return true
+}
+
+// placedRequestAnnotations are read from the pods already on a DIE: the mode
+// keeps hami-core and ENPU apart, and the policy, fixed at admission, keeps
+// ENPU pods with different policies apart.
+var placedRequestAnnotations = []string{
+	VNPUModeAnnotation,
+	"huawei.com/enpu-policy",
+	"huawei.com/scheduler.softShareDev.policy",
+}
+
+func (dev *Devices) PlacedRequestAnnotations() []string {
+	return placedRequestAnnotations
+}
+
+// PlacedRequestLabels is the policy label enpuPolicyOverride falls back to
+// when the pod has no policy annotation.
+func (dev *Devices) PlacedRequestLabels() []string {
+	return []string{"huawei.com/scheduler.softShareDev.policy"}
 }
 
 // softSliceModeCompatible keeps hami-core and ENPU on separate physical DIEs.
