@@ -163,6 +163,11 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 			klog.Errorf("skipping device uuid=%s: nvml GetName failed: %v", UUID, ret)
 			continue
 		}
+		// The topology score skips such a GPU, so registration must skip it too.
+		if _, _, ret := ndev.GetMigMode(); nvidia.IsUnusableGPU(ret) {
+			klog.Errorf("skipping device uuid=%s: nvml GetMigMode failed: %v", UUID, ret)
+			continue
+		}
 
 		registeredmem := int64(memoryTotal / 1024 / 1024)
 		if plugin.schedulerConfig.DeviceMemoryScaling != nil && *plugin.schedulerConfig.DeviceMemoryScaling != 1 && !isMigMode {
@@ -200,6 +205,12 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		if plugin.mpsV3 != nil {
 			info.Health = info.Health && plugin.mpsV3.gpuHealthy(UUID)
 			info.CustomInfo = plugin.mpsV3.deviceInfo(UUID)
+		}
+		if plugin.operatingMode == nvidia.CgroupMode && plugin.cgroupCompute != "" {
+			if info.CustomInfo == nil {
+				info.CustomInfo = map[string]any{}
+			}
+			info.CustomInfo[nvidia.CgroupComputeModeKey] = plugin.cgroupCompute
 		}
 		if isMigMode {
 			info.MIGProfiles = plugin.discoverMigProfiles(ndev, Model)
@@ -320,10 +331,10 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	}
 
 	var encodeddevices string
-	if plugin.operatingMode == nvidia.MpsV3Mode {
+	if plugin.operatingMode == nvidia.CgroupMode {
 		data, err := json.Marshal(*devices)
 		if err != nil {
-			return false, fmt.Errorf("marshal MPS v3 device registration: %w", err)
+			return false, fmt.Errorf("marshal cgroup device registration: %w", err)
 		}
 		encodeddevices = string(data)
 	} else {
