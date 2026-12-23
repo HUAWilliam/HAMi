@@ -1,0 +1,107 @@
+# PPU 跨节点张量+流水线并行部署样例（vllm tp=2 + pp=2，ray backend，
+# 双机各 2 卡，每 Pod ppu:2）
+#
+# 拓扑：head（pp rank0，tp=2 机内 2 卡，node2）+ worker（pp rank1，
+#       tp=2 机内 2 卡，810E）；服务暴露在 head 节点 :8866；
+#       API-key 鉴权、1M 上下文、最大 8 并发
+# 与 pp2 样例（qwen3next-80b-a3b-awq-pp2-cross-node.yaml）的差异：
+#   1. 单 Pod 请求 2 卡：limits alibabacloud.com/ppu: "2"，
+#      tp=2 在节点内完成（PCCL 机内互联），pp=2 跨机（ray pipeline）
+#   2. vllm 参数：--tensor-parallel-size 2 --pipeline-parallel-size 2
+#   3. --max-model-len 1048576（Qwen4 混合线性+稀疏注意力架构原生 1M，
+#      cache 占用远小于全注意力，8 并发 1M 上下文可行）
+#   4. --max-num-seqs 8（最大并发）、--api-key（Bearer 鉴权，生产请换强 key）
+# 共同坑位（详见 pkg/device/ppu/NODE-ADD.md E.5 / G 节）：
+#   - 跨机必须 --distributed-executor-backend ray；/dev/shm 需 emptyDir 扩容；
+#     head 等待判据用节点计数（ray status --verbose 不显示节点 IP）；
+#     worker 脚本尾部必须 tail -f 保活
+# 需按环境替换：nodeSelector 节点名、ray 集群网段 IP、模型路径、API 端口与 key
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen4-35b-tp2pp2-scripts
+  namespace: default
+data:
+  head.sh: |
+    #!/bin/bash
+    export NCCL_SOCKET_IFNAME=bond4
+    ray start --head --node-ip-address=13.69.130.2 --port=6379 --disable-usage-stats
+    echo "[head] ray head started (node2), waiting worker (810E) join..."
+    for i in $(seq 1 150); do
+      N=$(ray status --verbose 2>/dev/null | grep -c '^Node:')
+      [ "$N" -ge 2 ] && { echo "[head] worker joined after $((i*5))s"; break; }
+      sleep 5
+    done
+    ray status
+    echo "[head] starting vllm serve tp2pp2 (ray backend) on :8866"
+    exec vllm serve /models/Qwen4-35B-A3B-INT8 \
+      --served-model-name qwen4-35b-a3b-int8-tp2pp2 \
+      --port 8866 \
+      --max-model-len 1048576 \
+      --max-num-seqs 8 \
+      --gpu-memory-utilization 0.92 \
+      --tensor-parallel-size 2 \
+      --pipeline-parallel-size 2 \
+      --distributed-executor-backend ray \
+      --api-key sk-qwen4-35b-tp2pp2-8866
+  worker.sh: |
+    #!/bin/bash
+    export NCCL_SOCKET_IFNAME=bond4
+    echo "[worker] connecting ray head 13.69.130.2:6379"
+    for i in $(seq 1 60); do
+      ray start --address=13.69.130.2:6379 --disable-usage-stats && break
+      echo "[worker] retry $i..."; sleep 5
+    done
+    echo "[worker] joined, blocking"
+    ray status --verbose
+    tail -f /dev/null
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen4-35b-tp2pp2-head
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: 3028051601.cloud.j03.a3r301
+  hostNetwork: true
+  restartPolicy: Never
+  containers:
+  - name: vllm
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command: ["bash", "/scripts/head.sh"]
+    resources:
+      limits: {"alibabacloud.com/ppu": "2"}
+    volumeMounts:
+    - {name: models, mountPath: /models}
+    - {name: scripts, mountPath: /scripts}
+    - {name: dshm, mountPath: /dev/shm}
+  volumes:
+  - {name: models, hostPath: {path: /bmcp/models}}
+  - {name: scripts, configMap: {name: qwen4-35b-tp2pp2-scripts, defaultMode: 0755}}
+  - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 2Gi}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen4-35b-tp2pp2-worker
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: 3026011201.cloud.703.a3r301
+  hostNetwork: true
+  restartPolicy: Never
+  containers:
+  - name: ray-worker
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command: ["bash", "/scripts/worker.sh"]
+    resources:
+      limits: {"alibabacloud.com/ppu": "2"}
+    volumeMounts:
+    - {name: models, mountPath: /models}
+    - {name: scripts, mountPath: /scripts}
+    - {name: dshm, mountPath: /dev/shm}
+  volumes:
+  - {name: models, hostPath: {path: /bmcp/models}}
+  - {name: scripts, configMap: {name: qwen4-35b-tp2pp2-scripts, defaultMode: 0755}}
+  - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 2Gi}}

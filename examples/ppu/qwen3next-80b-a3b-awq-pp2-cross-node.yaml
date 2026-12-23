@@ -1,0 +1,101 @@
+# PPU 跨节点流水线并行部署样例（vllm pp=2，ray backend，双机各 1 卡）
+#
+# 拓扑：head（pp rank0，810E）+ worker（pp rank1，node2），hostNetwork，
+#       ray 集群 6379 端口互通，服务暴露在 head 节点 :8001
+# 前提与坑位（完整排障见 pkg/device/ppu/NODE-ADD.md E.5 / G 节）：
+#   1. 两节点镜像/模型/驱动/SDK 版本严格一致；模型 hostPath /bmcp/models 挂载
+#   2. 跨机 vllm 必须加 --distributed-executor-backend ray：
+#      默认 mp 后端（单节点）报
+#      "World size (2) is larger than the number of available GPUs (1)"
+#   3. /dev/shm 必须扩容：k8s 默认 64MB，vllm EngineCore 需 160MB+，
+#      用 emptyDir{medium: Memory} 挂 /dev/shm
+#   4. head 等 worker join 的判据用节点计数：
+#      ray status --verbose 只显示 node_id hash，不显示节点 IP，
+#      grep <IP> 恒超时（750s 后单节点 serve 报错退出）
+#   5. worker 脚本尾部必须保活（tail -f）：ray start daemon 化后脚本
+#      退出 = 容器退出 = raylet 被杀；禁用 exec（exec 后跑完即退）
+#   6. NCCL_SOCKET_IFNAME 按环境网卡替换（跨机不能 lo）
+# 需按环境替换：nodeSelector 节点名、ray 集群网段 IP、模型路径、API 端口
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen80b-pp2-scripts
+  namespace: default
+data:
+  head.sh: |
+    #!/bin/bash
+    export NCCL_SOCKET_IFNAME=bond4
+    ray start --head --node-ip-address=13.69.130.1 --port=6379 --disable-usage-stats
+    echo "[head] ray head started, waiting worker join (2 nodes)..."
+    for i in $(seq 1 150); do
+      N=$(ray status --verbose 2>/dev/null | grep -c '^Node:')
+      [ "$N" -ge 2 ] && { echo "[head] worker joined after $((i*5))s"; break; }
+      sleep 5
+    done
+    ray status
+    echo "[head] starting vllm serve pp=2 (ray backend) on :8001"
+    exec vllm serve /models/Qwen3-Next-80B-A3B-Instruct-AWQ-4bit \
+      --served-model-name qwen3next-80b-pp2 --port 8001 --max-model-len 8192 \
+      --gpu-memory-utilization 0.92 --pipeline-parallel-size 2 \
+      --distributed-executor-backend ray
+  worker.sh: |
+    #!/bin/bash
+    export NCCL_SOCKET_IFNAME=bond4
+    echo "[worker] connecting ray head 13.69.130.1:6379 (retry until head up)"
+    for i in $(seq 1 60); do
+      ray start --address=13.69.130.1:6379 --disable-usage-stats && break
+      echo "[worker] retry $i..."; sleep 5
+    done
+    echo "[worker] joined, blocking"
+    ray status --verbose
+    tail -f /dev/null
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen80b-pp2-head
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: 3026011201.cloud.703.a3r301
+  hostNetwork: true
+  restartPolicy: Never
+  containers:
+  - name: vllm
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command: ["bash", "/scripts/head.sh"]
+    resources:
+      limits: {"alibabacloud.com/ppu": "1"}
+    volumeMounts:
+    - {name: models, mountPath: /models}
+    - {name: scripts, mountPath: /scripts}
+    - {name: dshm, mountPath: /dev/shm}
+  volumes:
+  - {name: models, hostPath: {path: /bmcp/models}}
+  - {name: scripts, configMap: {name: qwen80b-pp2-scripts, defaultMode: 0755}}
+  - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 2Gi}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen80b-pp2-worker
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: 3028051601.cloud.j03.a3r301
+  hostNetwork: true
+  restartPolicy: Never
+  containers:
+  - name: ray-worker
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command: ["bash", "/scripts/worker.sh"]
+    resources:
+      limits: {"alibabacloud.com/ppu": "1"}
+    volumeMounts:
+    - {name: models, mountPath: /models}
+    - {name: scripts, mountPath: /scripts}
+    - {name: dshm, mountPath: /dev/shm}
+  volumes:
+  - {name: models, hostPath: {path: /bmcp/models}}
+  - {name: scripts, configMap: {name: qwen80b-pp2-scripts, defaultMode: 0755}}
+  - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 2Gi}}
