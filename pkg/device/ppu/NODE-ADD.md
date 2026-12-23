@@ -344,7 +344,29 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
     ≈ N×30s 串行绑定；**批量扩容就绪时间按 N×30s 预估**，
     串行创建（逐个 apply/滚动）不受影响；
   - 释放回落 ✓（delete 后 scheduler 记账 0 残留）；
-- E.4/E.5 待跑（qwen 双副本/跨机 pp 需先拉资产 D 节）。
+- **E.4 ConfigMap 档位切换**（2026-12-23，node2 双档全链实测）：
+  - **部署链**：DS（nsenter 宿主跑 manager）+ ConfigMap
+    `ppu-mig-config`（baseline='ppu=14,ppu-28u.4g48gb=4' /
+    training='ppu=12,ppu-28u.4g48gb=8'）+ node label 触发；
+    worker 节点前置：宿主 `/root/ppu-test/`（脚本+kubeconfig）+
+    本地镜像（810E ctr export → scp 内网 → import，119MB
+    0.4s）；
+  - **baseline**：16 整卡 → 14+4（自动 drain→enable→verify→
+    plugin restart→converged annotation=4=allocatable=ppu-smi）✓；
+  - **training（升档）**：14+4 → 12+8（增量 add4=[2,3]，不动
+    已有 MIG 卡 0/1）✓；
+  - **baseline 回切（降档）**：12+8 → 14+4（增量 del4=[2,3]）✓；
+  - **隔离 ✓**：810E 全程 14+4 不动（无 label → manager
+    disabled）；
+  - **动态 MIG 可调度 ✓**：node2 切出的 MIG 实例 pod 调度成功
+    （annotation `...-ppu-28u.4g48gb-7,...,49152,100`）；
+  - **过程中发现并修复 4 个多机问题**（详见 G 节）：跨节点
+    evict 误删（pods_on_cards 补 nodeName 过滤）、切分后 plugin
+    不注册（apply_changes 补 systemctl restart）、CRLF 污染
+    （build 链 sed 规范化）、清 state 与旧 manager 竞态（修复
+    版先 restart DS 再清 state）；80B 被旧版 manager 误删两次
+    后恢复（gen 冒烟"收到" ✓）；
+- E.5 待跑（跨机 pp 需先拉资产 D 节）。
 
 **E.5 跨机 pp 注意**（vllm 双机 pipeline parallel 等）：
 
@@ -389,11 +411,16 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | exporter 报他节点 pod（Prometheus 双计） | v2 分配层拉全集群 pod 无节点过滤 | 升 v2.1（`--field-selector spec.nodeName`，`--node-name` 默认 hostname） |
 | 受限 SA exporter 仍无 layout/applied 族 | ClusterRole 漏 `nodes list` → `get nodes -o name`（node_name 自动检测）403 静默失败 | RBAC 补 `list` verb（v2.1 起 `--node-name` 默认 hostname 不再依赖该调用） |
 | 批量并发创建 N 副本就绪慢（~30s/个），`BindingFailed: node lock contention` 刷屏 | HAMi 节点锁设计：bind 后节点锁 30s 防并发双占，同节点绑定串行化 | **非故障**：等 N×30s；急用分批创建或临时 `hami.io/node-scheduler-policy: spread`；勿重启 scheduler（会丢锁重赛） |
+| node2 manager 误删 810E 的整卡 Pod（跨节点驱逐） | manager `pods_on_cards` 拉全集群 pod 无 nodeName 过滤，两节点卡号重叠（都有卡 0/1）时误判"占用目标卡" | 已修（manager.py 补 `spec.nodeName != node` 跳过）；多机上线前必用修复版 |
+| manager 切分成功但新 MIG 不注册（allocatable 无新资源，Pod Pending） | plugin ListAndWatch 不动态增发设备（§C.10③），apply_changes 原缺 restart | 已修（verify 后 `systemctl restart ppu-mig-device-plugin`，失败记 state=error） |
+| 远端跑 .sh 报 `$'\r': command not found` 逐行炸 | repo 在 Windows 工作区（git autocrlf）→ put 上去的脚本带 CRLF | build 链已加 `sed -i 's/\r$//'` 规范化（打包前统一 LF）；手工 put 的 .sh 到远端先 sed 一遍 |
+| 修 manager 后清 error state 反而业务 Pod 被删（二次事故） | 竞态：旧版 manager 还在 30s 循环，state 被清后立刻走 apply（带着旧 bug） | **顺序铁律：先 restart DS（换修复版）→ 再清 state**；清 state 用 `kubectl annotate node <n> <key>-`（带 node 前缀，漏前缀静默失败） |
 
 ---
 
-版本：v1.2（2026-12-22，E.2 多节点调度策略矩阵完成——binpack/
-spread 覆盖/卡 spread/MIG 剔除/score 日志全实锤；v1.1：node2
-`3028051601.cloud.j03.a3r301` 双节点实测回填：C.0 受限 kubeconfig、
-E.1 定向调度、exporter v2.1 多机隔离、G 节 4 新坑。v1（2026-12-16）
+版本：v1.4（2026-12-23，E.4 档位切换双档全链实测：DS 部署链、
+baseline/training 升降档、810E 隔离、动态 MIG 可调度；修复 4 个
+多机问题：跨节点 evict、plugin restart 缺失、CRLF、清 state 竞态，
+G 节 +4 速查行。v1.3：E.3 多副本并发分布；v1.2：E.2 调度策略矩阵；
+v1.1：node2 `3028051601.cloud.j03.a3r301` 纳管回填；v1（2026-12-16）
 基于 810E 单节点实测基线编写）。

@@ -187,6 +187,11 @@ def pods_on_cards(node, cards):
         alloc = (meta.get('annotations') or {}).get(ALLOC_ANNO)
         if not alloc:
             continue
+        # 多节点：只匹配本节点 Pod。他节点 Pod 的 alloc 卡号与
+        # 本节点目标卡号重叠时会误判"占用目标卡"（双节点实测：
+        # node2 manager 误驱逐 810E 卡 1 上的整卡 Pod）。
+        if (pod.get('spec') or {}).get('nodeName') != node:
+            continue
         hit = parse_alloc_cards(alloc, order) & set(cards)
         if hit:
             hits.append((meta.get('namespace'), meta.get('name'),
@@ -223,6 +228,12 @@ def apply_changes(node, add4, add8, del4, del8):
         for c in add8:
             run_ctl('enable', c, '8g96gb')
         run_ctl('verify', '--timeout', 360)
+        # 切分后必须重启 plugin 才注册新 MIG 资源：plugin 的
+        # ListAndWatch 不会动态增发设备（DEPLOY §C.10③/NODE-ADD G 节
+        # 实测坑）。已运行 Pod 不受 restart 影响（env 已注入）；
+        # restart 失败视为 apply 失败（资源未生效）→ state=error。
+        subprocess.run(['systemctl', 'restart', 'ppu-mig-device-plugin'],
+                       check=True, timeout=120)
     finally:
         run_ctl('restore')
 
