@@ -270,6 +270,45 @@ curl -s http://<node2-ip>:9402/metrics | grep ppu_up      # exporter（可选）
 # hami_gpu_memory_limit_bytes{device_type="ppu"} 期望 98304MiB 换算字节数（label 已打）
 ```
 
+### C.14 三件套容器化：systemd → DS Pod（Phase 1，双节点实测 2026-12-23）
+
+解决多节点分发/升级难（此前二进制+systemd 逐台 scp+restart）。三件套全部
+DS 化：plugin/exporter/manager 均为 `kube-system` 下 DS，升级=
+`kubectl rollout restart ds`（秒级滚动，已跑 pod 无损——kubelet checkpoint
+保留设备注入，tp2pp2 双 pod 107 分钟运行实测无中断）。
+
+**镜像**：`ppu-mig-device-plugin:v2.11.0-ppu.2`（源码 `cmd/ppu-mig-device-plugin`
+构建+`ppu-smi` 打包；base=hami 镜像 ubuntu 层。注意 kube-scheduler 等
+distroless base 无 glibc，动态二进制报 `exec: no such file or directory`）。
+
+**切换 SOP**（约 1 分钟窗口，期间新 pod 不可调度该节点，已跑 pod 不受影响）：
+
+```bash
+# 1) 双节点停 systemd：systemctl stop ppu-mig-device-plugin ppu-smi-exporter
+# 2) apply DS（examples/ppu/ppu-device-plugin-ds.yaml、ppu-smi-exporter-ds.yaml）
+# 3) 验证：plugin 日志 "serving alibabacloud.com/ppu (16 devices)"
+#    + layout annotation updated；exporter :9402 ppu_up 1
+# 4) 双节点 disable systemd（防重启回 systemd）
+```
+
+**plugin DS 要点**（实测坑）：
+- `--ppu-smi=` 必须显式指（默认 /usr/bin 找不到，镜像内 /usr/local/bin）；
+- kubeconfig hostPath File 挂载：mountPath 写**完整文件路径**（挂目录名报
+  `not a directory`）；810E 需先从 node2 补 `/etc/kubernetes/ppu-node.conf`；
+- `--node-name=$(NODE_NAME)`+fieldRef spec.nodeName（替代 systemd 硬编码）；
+- 挂载：kubelet device-plugins sock+ppu-node.conf+alixpu-caps/imex/sep+
+  /sys/fs/cgroup（--cgroup-allow 扫描 v1 devices）。
+
+**exporter DS 要点**：nsenter 式（hostPID+privileged，nsenter -t 1 宿主
+python3 跑 /root/ppu-test/ppu-smi-exporter.py）——脚本不在镜像里，**新节点
+须先放脚本**（node2 缺脚本 CrashLoop 实测，rsync 补上自愈）。manager 同理
+（node2 缺镜像 ImagePullBackOff 6h 实测，save+rsync+ctr import 后自愈——
+**无 registry 环境新节点接入必须带镜像+脚本，见 G 速查**）。
+
+**升级链路 demo**（2026-12-23 实测）：`kubectl rollout restart ds
+ppu-mig-device-plugin-ds` → 双 pod ~10s 滚动完成 → 调度冒烟
+（ppu:1 pause pod bind+Running）✓ → tp2pp2 服务 0 中断 ✓。
+
 ## D. 资产拉取（跑大模型才需要）
 
 hosts/ossutil/凭证从 810E 拷贝（`/root/.ossutilconfig`，**权限
@@ -329,6 +368,22 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
   - **版本对齐注**：集群 hami-scheduler 镜像为 ppu-test
     （P2.5 build，调度逻辑与 v2.11.0-ppu.1 一致，记账修复
     d54f40f3 不影响调度决策）；升级正式镜像后建议重跑本矩阵；
+  - **E.2 v2.11.0-ppu.2 回归**（2026-12-23，scheduler 升级
+    `hami:v2.11.0-ppu.2`（00e346dd，含上游 #3882 MIG Filter
+    缓存修复）后重跑，node2 定向 6 矩阵全绿）：
+    - m1 ppu:1 binpack ✓（`branch="binpack"` picked ppu-13@15，
+      candidates=12=14−tp2pp2 head 2，hasCardInfo=true）；
+    - m2 ppu:1 spread ✓（picked ppu-7@9）；
+    - m3 **ppu:2 binpack（新增）** ✓（nums=2，picked
+      ppu-13@15+ppu-12@14——紧邻聚集）；
+    - m4 **ppu:2 spread（新增）** ✓（picked ppu-7@9+ppu-1@3——
+      分散，与 binpack 组合区分明确）；
+    - m5 MIG ppu-28u.4g48gb:1 ✓（candidates=4 MIG 池，picked
+      -3@1，Idx=17 CustomInfo.ppuCard=1）；
+    - m6 节点策略（无 nodeSelector）✓（810E score 6.63 vs
+      node2 3.47，低分优先选 node2，语义与设计一致）；
+    - 全部 bind 成功+节点锁 set/release 正常+pod 删除后
+      cache cleanup 即时；
 - **已知差异（非阻塞）**：node2 无 `ppu-28u.4g48gb` 资源（未切
   MIG，布局选择）；exporter 31 族（applied 族需 manager DS，未
   部署不出现属正常）；`ppu-smi mig -lci` 每 10s 报 exit 6（无

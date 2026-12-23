@@ -1,0 +1,52 @@
+# PPU exporter 容器化部署样例（Phase 1，双节点实测 2026-12-23）
+#
+# 用途：ppu-smi-exporter 从 systemd 切换为 DS Pod。采用 nsenter 式
+#       （hostPID + privileged，进宿主 PID 1 命名空间跑宿主 python3），
+#       与 ppu-mig-manager DS 同款模式——脚本留在宿主
+#       /root/ppu-test/ppu-smi-exporter.py，DS 只管生命周期。
+# 前置（实测坑，node2 曾缺脚本 CrashLoop）：
+#   新节点必须先放脚本：rsync /root/ppu-test/ppu-smi-exporter.py
+#   到目标节点同路径；LD_LIBRARY_PATH 与 systemd unit 保持一致。
+# 切换窗口：先 systemctl stop ppu-smi-exporter（双节点）→ apply 本文件
+#           → 验证 :9402 ppu_up 1 → systemctl disable。
+# 验证：curl http://<node-ip>:9402/metrics | grep ppu_up
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ppu-smi-exporter-ds
+  namespace: kube-system
+  labels:
+    app: ppu-smi-exporter
+spec:
+  selector:
+    matchLabels:
+      app: ppu-smi-exporter
+  template:
+    metadata:
+      labels:
+        app: ppu-smi-exporter
+    spec:
+      priorityClassName: system-node-critical
+      hostPID: true
+      hostNetwork: true
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: exporter
+        image: docker.io/library/ppu-mig-device-plugin:v2.11.0-ppu.2
+        imagePullPolicy: IfNotPresent
+        command:
+        - nsenter
+        - -t
+        - "1"
+        - -m
+        - -u
+        - -i
+        - -n
+        - -p
+        - --
+        - sh
+        - -c
+        - export LD_LIBRARY_PATH=/opt/cpn/pccl/lib:/opt/pg1/CUDA_SDK/lib64:/opt/pg1/lib:/opt/pg1/sailSHMEM/lib:; exec /usr/bin/python3 /root/ppu-test/ppu-smi-exporter.py --port 9402 --ttl 15
+        securityContext:
+          privileged: true
