@@ -366,16 +366,50 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
     （build 链 sed 规范化）、清 state 与旧 manager 竞态（修复
     版先 restart DS 再清 state）；80B 被旧版 manager 误删两次
     后恢复（gen 冒烟"收到" ✓）；
-- E.5 待跑（跨机 pp 需先拉资产 D 节）。
+- **E.5 跨机 pp**（2026-12-23，vllm 0.27 双机 pipeline
+  parallel 全链实测，**多机验收收官**）：
+  - **形态**：双 Pod 各 `ppu: 1` hostNetwork（head=810E +
+    worker=node2），ConfigMap 挂脚本；ray 集群
+    （head `--node-ip-address` + worker `--address`）+
+    `vllm serve --pipeline-parallel-size 2
+    --distributed-executor-backend ray`；
+  - **资产分发**（D 节）：模型 46G 内网 rsync + asllm 镜像
+    37G（810E `/bmcp/images/asllm_2.2.1-post...tar` 直接
+    tar 源，免重 export）scp 内网 55-59s + `ctr import
+    --all-platforms` + retag `qwen4-devel`（import 的是
+    原始长 tag，pod 引用短 tag，**必 retag**）；
+    内网实测 bond5（13.69.130.x）445MB/s 最快；
+  - **ray 集群 ✓**：2 节点 2 GPU（`ray status --verbose`
+    两 Node，`0.0/2.0 GPU`）；
+  - **vllm pp=2 ✓**：ray backend 双卡加载（rank0=810E、
+    rank1=node2），`Application startup complete` +
+    `:8001/v1/models` 注册 `qwen3next-80b-pp2`；
+  - **gen 冒烟 ✓**：中文请求正常回复（30 in/57 out，
+    `system_fingerprint: vllm-0.27.0-pp2`）；
+  - **过程中修 6 个坑**（详见 G 节 E.5 段）：vllm 缺
+    ray 后端、/dev/shm 64MB、head wait grep IP 恒 miss、
+    worker exec 退出、kubelet 重启 plugin 重注册超时、
+    eviction 误报删镜像（disk-pressure taint）。
 
 **E.5 跨机 pp 注意**（vllm 双机 pipeline parallel 等）：
 
-1. `NCCL_SOCKET_IFNAME=bond0`（**跨机不能 lo**；单机多卡才是 lo
-   ——810E 实测多网卡下 NCCL bootstrap 自动探测会挂死，见
-   DEPLOY.md §A.6.1）；
+1. `NCCL_SOCKET_IFNAME=bond4`（**跨机不能 lo**；单机多卡
+   才是 lo——810E 实测多网卡下 NCCL bootstrap 自动探测会
+   挂死，见 DEPLOY.md §A.6.1；实测 bond4 即通，ray 通信
+   走 13.69.130.x 网段）；
 2. 两节点镜像/模型/驱动/SDK 版本严格一致（A 节 #3）；
-3. hostNetwork 下确认 master_addr/mq_connect_ip 走 bond0 网段
-   且互通。
+3. **`--distributed-executor-backend ray` 必加**：vllm
+   默认 mp 后端（单节点），报 `World size (2) is larger
+   than available GPUs (1)`；
+4. **/dev/shm 必扩**：pod 默认 64MB，vllm EngineCore 需
+   160MB+，双 pod 加 `emptyDir{medium: Memory,
+   sizeLimit: 2Gi}` 挂 `/dev/shm`；
+5. **head 等 worker join 判据用节点计数**（`ray status
+   --verbose | grep -c '^Node:'` ≥ 2）：`--verbose`
+   只显示 node_id hash **不显示 IP**，grep IP 恒超时；
+6. **worker 脚本必须保活**（尾部 `tail -f /dev/null`）：
+   `ray start` daemon 化后脚本退出=容器退出=raylet 被杀；
+   **禁 `exec ray status`**（跑完即退）。
 
 ## F. 验收清单
 
@@ -415,12 +449,20 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | manager 切分成功但新 MIG 不注册（allocatable 无新资源，Pod Pending） | plugin ListAndWatch 不动态增发设备（§C.10③），apply_changes 原缺 restart | 已修（verify 后 `systemctl restart ppu-mig-device-plugin`，失败记 state=error） |
 | 远端跑 .sh 报 `$'\r': command not found` 逐行炸 | repo 在 Windows 工作区（git autocrlf）→ put 上去的脚本带 CRLF | build 链已加 `sed -i 's/\r$//'` 规范化（打包前统一 LF）；手工 put 的 .sh 到远端先 sed 一遍 |
 | 修 manager 后清 error state 反而业务 Pod 被删（二次事故） | 竞态：旧版 manager 还在 30s 循环，state 被清后立刻走 apply（带着旧 bug） | **顺序铁律：先 restart DS（换修复版）→ 再清 state**；清 state 用 `kubectl annotate node <n> <key>-`（带 node 前缀，漏前缀静默失败） |
+| 跨机 pp vllm 报 `World size (2) is larger than the number of available GPUs (1)` | vllm 0.27 默认 mp 后端（单节点），ray 集群两卡不可见 | serve 必加 `--distributed-executor-backend ray` |
+| vllm EngineCore 报 `Insufficient space in /dev/shm: 160 MiB required, 64 MiB free` | k8s pod 默认 /dev/shm 64MB | 双 pod 加 `emptyDir{medium: Memory, sizeLimit: 2Gi}` 挂 `/dev/shm` |
+| head 等 worker join 恒超时（750s 后单节点 serve 报错退出） | `ray status --verbose` 只显示 node_id hash **不显示节点 IP**，`grep <IP>` 恒 miss | wait 判据改节点计数：`ray status --verbose \| grep -c '^Node:'` ≥ 2 |
+| worker pod 秒 Completed（join 后容器退出，raylet 被杀） | worker.sh `exec ray status --verbose`：exec 替换 shell，跑完即退，`; tail -f` 在 exec 后永不执行 | 去 exec；脚本尾部 `tail -f /dev/null 2>/dev/null \|\| sleep infinity` 保活 |
+| kubelet 重启后 PPU Pod Pending `Insufficient ppu` + plugin 日志循环 `re-register ... DeadlineExceeded` | kubelet 重启清空 device plugin registry，plugin 持旧 kubelet.sock 重注册超时，allocatable 丢失 | `systemctl restart ppu-mig-device-plugin`（重连新 sock，serving 日志恢复 14+4）；**SOP：重启 kubelet 后必查 plugin serving** |
+| node2 反复 `node.kubernetes.io/disk-pressure` taint + 刚 import 的大镜像被删（盘仅 48%） | kubelet eviction manager 误报 ephemeral-storage 压力 → eviction 触发 imageGC 删"未使用"镜像（刚 import 无 pod 引用必中招）；多轮 import→删→import 死循环 | kubelet config 调宽 `evictionHard: {nodefs.available: 5Gi, ...}` + `imageGCHighThresholdPercent: 95`；import 完立即起 pod（in-use 保护）；taint 手动 `kubectl taint node <n> node.kubernetes.io/disk-pressure-` |
 
 ---
 
-版本：v1.4（2026-12-23，E.4 档位切换双档全链实测：DS 部署链、
-baseline/training 升降档、810E 隔离、动态 MIG 可调度；修复 4 个
-多机问题：跨节点 evict、plugin restart 缺失、CRLF、清 state 竞态，
-G 节 +4 速查行。v1.3：E.3 多副本并发分布；v1.2：E.2 调度策略矩阵；
+版本：v1.5（2026-12-23，E.5 跨机 pp 收官：vllm 0.27 双机
+pipeline parallel（ray backend）全链实测，ray 集群 2 节点
+2 GPU、pp=2 双卡加载、:8001 服务 + gen 冒烟全绿；G 节 +6
+速查行（ray 后端/dev-shm/wait 判据/worker 保活/plugin
+重注册/eviction 误报删镜像）。v1.4：E.4 档位切换双档全链；
+v1.3：E.3 多副本并发分布；v1.2：E.2 调度策略矩阵；
 v1.1：node2 `3028051601.cloud.j03.a3r301` 纳管回填；v1（2026-12-16）
 基于 810E 单节点实测基线编写）。
