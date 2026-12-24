@@ -411,6 +411,24 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
     ≈ N×30s 串行绑定；**批量扩容就绪时间按 N×30s 预估**，
     串行创建（逐个 apply/滚动）不受影响；
   - 释放回落 ✓（delete 后 scheduler 记账 0 残留）；
+- **E.3b ppu:2 多卡并发矩阵**（2026-12-24，pause pod，P1-2）：
+  - **6×ppu:2 并发 pin node1**：全 Ready @172s（≈6×30s
+    串行锁，E.3 的 N×30s 预期在多卡同样成立）；node lock
+    contention 102 次零失败；**12 卡互斥无双占**（逐 pod
+    注解核对 0,1,3,4,7,8,9,11,12,13,14,15）；不挤占在跑
+    TP4 worker（卡 2/10 保持）；
+  - **第 7 个占满剩余**：拿到最后 2 张空闲卡 5/6（14 卡
+    全满）；**第 8 个无 pin 溢出**：binpack 溢出 node2
+    （node1 100% 满），拿 1/8 避开 TP4 head（2/3）；
+  - **释放回落 ✓**：并发 delete 8 pod 残留 0、cache
+    cleanup 即时（8 次）、释放卡立即可复用（重新 apply
+    秒级拿回 3/8）；TP4 head/worker 全程无扰（92m）；
+  - **卡对模式**：并发+卡默认 spread——每 pod 2 卡分散
+    （无紧邻聚集；单 pod 的 binpack 卡策略才聚集，见
+    E.2 m3）；并发锁重试基于最新 cache（无 stale 双占）；
+  - **核对铁律**：占卡必须实时查注解——pod 重新 apply 后
+    分配会变（TP4 head 从 1/7 变 2/3），引用历史快照会
+    误判双占；
 - **E.4 ConfigMap 档位切换**（2026-12-23，node2 双档全链实测）：
   - **部署链**：DS（nsenter 宿主跑 manager）+ ConfigMap
     `ppu-mig-config`（baseline='ppu=14,ppu-28u.4g48gb=4' /
@@ -498,7 +516,7 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | privileged Pod 被拒 | HAMi webhook 硬编码拦截 | 不用 privileged（改走 cgroup-allow） |
 | Pod Pending `Insufficient ppu` | device plugin 未起/未上报 | C 节验证三连；看 kubelet 日志 |
 | 新节点 MIG 资源消失 | 官方插件枚举失败 | 换自研 ppu-mig-device-plugin（DEPLOY.md 方式二 §2.4） |
-| manager 双跑/抖动 | systemd 版与 DS 并存 | `systemctl disable --now ppu-mig-manager` |
+| manager 双跑/抖动 | systemd 版与 DS 并存（历史成因） | 已根治（2026-12-24）：双节点退役 systemd unit 已删，plugin/manager/exporter 全 Pod 部署 |
 | 重启后 MIG 资源消失 / PPU Pod 卡 `UnexpectedAdmissionError` | `alixpu-mig-manager`（enabled，开机 `gpu-agent apply`）按 config.yaml custom-config（全 16 卡 mig-enabled: false）**主动清 MIG**——非纯驱动易失（DEPLOY.md §C.10 根因，2026-12-24 修正）；Pod 准入失败是终态 | DEPLOY.md §C.10 重启 SOP：停 exporter → 重建 MIG → recreate pods；持久 MIG 改 config.yaml（跨机 TP/PP 节点**勿改**——重启回整卡是 A.6.1 堵点三保护） |
 | 切分报 `No MIG-enabled devices found` 但 `-mig 1` 报 in use | pg-exporter 持有 fd 挡启用（用户态报错误导） | 先 `systemctl stop gpu_exporter`（§C.10 ①） |
 | Pod `Completed` + umd `HW under unreliable state` / `hggcErrorDevicesUnavailable` | PCCL 死锁进程被 `pkill -9` 强杀，实例 context + 硬件状态残留（§C.11） | 删 Pod 重试调度到干净实例；根治走 A.3 recreate-mig 或重启；**预防：死锁进程用容器级 stop，禁 pkill -9** |
@@ -526,7 +544,11 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 
 ---
 
-版本：v1.7（2026-12-24，MIG 重启丢失根因修正：非纯驱动易失——
+版本：v1.8（2026-12-24，E.3b ppu:2 多卡并发矩阵全绿（P1-2：
+6 并发互斥/占满/溢出/回落 + 卡对模式与核对铁律）；plugin/
+manager/exporter 全 Pod 化收官——双节点退役 systemd unit
+已删，exporter DS 恢复（9402 双节点 535/515 指标））。
+v1.7（2026-12-24，MIG 重启丢失根因修正：非纯驱动易失——
 `alixpu-mig-manager.service`（enabled oneshot）开机
 `gpu-agent apply` 按 config.yaml custom-config（全 16 卡
 mig-enabled: false）主动清 MIG；持久化=改该配置，跨机 TP/PP
