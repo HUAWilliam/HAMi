@@ -1255,6 +1255,13 @@ hami_gpu_shared_count{...} 1    hami_node_gpu_memory_allocated_ratio{...} 1
 > 入口文档 `charts/hami/OFFLINE-INSTALL.md`（面向目标环境运维）；
 > 镜像构建定义 `docker/Dockerfile.offline`；本节记录**构建过程与
 > 810E 实测坑**，供下次发版复现。
+>
+> **v2.11.0-ppu.2 变更（2026-12-24）**：节点级组件改为 **Pod 形态**
+> （plugin/exporter 全部 DS 化，离线包不再含 systemd 二进制安装；
+> `bin/` 与 `ppu-node-components` 旧结构废弃），安装入口为包内
+> `install.sh`（import 镜像 → 放脚本 → apply DS）。主镜像
+> `hami:v2.11.0-ppu.2`（00e346dd，含上游 #3882 MIG Filter 缓存
+> 修复）。迁移 SOP 与实测坑见 `NODE-ADD.md` §C.14。
 
 ### 产物（dist/hami-offline-v2.11.0-ppu.1/，302MB）
 

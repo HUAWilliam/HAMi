@@ -172,9 +172,11 @@ kubectl get pods -n kube-system -o wide | grep <node2>   # CNI/kube-proxy 就位
 
 ## C. PPU 设备链部署（节点级三件套）
 
-组件从离线包 `ppu-node-components-v2.11.0-ppu.1.tgz`（含
-`ppu-mig-device-plugin`/`scripts/`/`systemd/`）安装，或从 810E
-`/root/ppu-test/` 拷贝：
+组件从离线包 `ppu-node-components-v2.11.0-ppu.2.tgz`（Pod 形态：
+plugin 镜像 + DS manifests + 宿主脚本 + `install.sh`）安装，
+或从 810E `/root/ppu-test/` 拷贝。**v2.11.0-ppu.2 起三件套全部
+DS Pod 运行，不再使用 systemd 二进制安装**（迁移 SOP 见
+charts/hami/OFFLINE-INSTALL.md"从旧版 systemd 形态迁移"节）。
 
 **C.0 受限 kubeconfig（worker 节点必做，先于插件启动）**：
 
