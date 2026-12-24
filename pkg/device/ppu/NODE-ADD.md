@@ -499,7 +499,7 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | Pod Pending `Insufficient ppu` | device plugin 未起/未上报 | C 节验证三连；看 kubelet 日志 |
 | 新节点 MIG 资源消失 | 官方插件枚举失败 | 换自研 ppu-mig-device-plugin（DEPLOY.md 方式二 §2.4） |
 | manager 双跑/抖动 | systemd 版与 DS 并存 | `systemctl disable --now ppu-mig-manager` |
-| 重启后 MIG 资源消失 / PPU Pod 卡 `UnexpectedAdmissionError` | **MIG 切分不跨重启持久**（PPU 与 NVIDIA 语义不同），Pod 准入失败是终态 | DEPLOY.md §C.10 重启 SOP：停 exporter → 重建 MIG → recreate pods |
+| 重启后 MIG 资源消失 / PPU Pod 卡 `UnexpectedAdmissionError` | `alixpu-mig-manager`（enabled，开机 `gpu-agent apply`）按 config.yaml custom-config（全 16 卡 mig-enabled: false）**主动清 MIG**——非纯驱动易失（DEPLOY.md §C.10 根因，2026-12-24 修正）；Pod 准入失败是终态 | DEPLOY.md §C.10 重启 SOP：停 exporter → 重建 MIG → recreate pods；持久 MIG 改 config.yaml（跨机 TP/PP 节点**勿改**——重启回整卡是 A.6.1 堵点三保护） |
 | 切分报 `No MIG-enabled devices found` 但 `-mig 1` 报 in use | pg-exporter 持有 fd 挡启用（用户态报错误导） | 先 `systemctl stop gpu_exporter`（§C.10 ①） |
 | Pod `Completed` + umd `HW under unreliable state` / `hggcErrorDevicesUnavailable` | PCCL 死锁进程被 `pkill -9` 强杀，实例 context + 硬件状态残留（§C.11） | 删 Pod 重试调度到干净实例；根治走 A.3 recreate-mig 或重启；**预防：死锁进程用容器级 stop，禁 pkill -9** |
 | 卡 `ppu-smi -r` 报 active processes 但 Processes=None | 驱动 context 内部计数残留（§C.9/§C.11），reset 被挡死循环 | 实例级重建（A.3 recreate-mig）或整机重启 |
@@ -526,7 +526,12 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 
 ---
 
-版本：v1.6（2026-12-24，E.2 补 m7 topology-aware 实测：ppu:2
+版本：v1.7（2026-12-24，MIG 重启丢失根因修正：非纯驱动易失——
+`alixpu-mig-manager.service`（enabled oneshot）开机
+`gpu-agent apply` 按 config.yaml custom-config（全 16 卡
+mig-enabled: false）主动清 MIG；持久化=改该配置，跨机 TP/PP
+节点保持全整卡勿改（A.6.1 堵点三保护）；G 节根因列同步修正）。
+v1.6（2026-12-24，E.2 补 m7 topology-aware 实测：ppu:2
 落 ICN2 对 ppu-8+11@200 分、ppu:1 反向落边缘 ppu-9@209 分，
 决策分+hint 可解释；G 节 +1 速查行：跨机 TP/PP 节点禁开 MIG
 mode——双节点 TP4 决定性实验实锤 MIG mode 卡断 PCCL 全局

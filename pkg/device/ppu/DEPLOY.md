@@ -1117,8 +1117,11 @@ checkpoint 一致。v1 备份留于 `ppu-smi-exporter.py.v1`。
   **规则：参与跨机 TP/PP 的节点禁开 MIG mode**
   （`ppu-smi -i N -mig 0`，disable 前先
   `systemctl stop gpu_exporter`）；单机 MIG pod 独立推理
-  （TP=1）不受影响；MIG mode 重启即丢（易失），重启自然回
-  整卡不残留；
+  （TP=1）不受影响；**重启保护**：`alixpu-mig-manager.service`
+  （oneshot，开机跑 `gpu-agent apply`，读
+  `/etc/alixpu-mig-manager/config.yaml` custom-config——实测
+  双节点均全 16 卡 `mig-enabled: false`）主动清 MIG mode 与
+  实例，重启自然回整卡不残留（根因详见 C.10）；
 - **堵点一/二修任一即可解锁双 MIG 聚合**（厂商侧，详见问题报告
   `PPU-MIG-MULTI-DEVICE-ISSUE.md` v1.4；
   堵点二新证据建议补入 v1.5：PCCL `pcclGetPpuDevInfo` 不支持
@@ -1525,12 +1528,22 @@ recreate-mig。
 
 ### C.10 整机重启恢复 SOP（810E 实测 2026-12-17）
 
-> **关键行为：PPU MIG 切分不跨重启持久**（与 NVIDIA MIG 持久化
-> 语义**不同**）——重启后 MIG 模式与实例全部丢失（`ppu-smi -L`
-> 无 MIG 行、`ppu-smi mig -lgip` 报 `No MIG-enabled devices
-> found`）。同时 Profile ID 跨重启漂移（实测重启前 4g48gb=5，
-> 重启后=9），**切分命令用短名语法勿用 Profile ID**。以下为
-> 实测验证的完整恢复序列。
+> **关键行为：PPU MIG 切分不跨重启持久**——重启后 MIG 模式与
+> 实例全部丢失（`ppu-smi -L` 无 MIG 行、`ppu-smi mig -lgip`
+> 报 `No MIG-enabled devices found`）。**根因（2026-12-24
+> 修正）：非纯驱动易失**——`alixpu-mig-manager.service`
+> （厂商/云管，oneshot，`WantedBy=multi-user.target +
+> alixpu-gpu-reset.target`，**enabled 开机必跑**）执行
+> `gpu-agent apply -t alixpu -c PPU-ZW810E`，按
+> `/etc/alixpu-mig-manager/config.yaml` 的 custom-config
+> （实测双节点均全 16 卡 `mig-enabled: false` + `mig-devices:`
+> 空）**主动清掉 MIG mode 与实例**。含义：① 改该 config.yaml
+> （或云管平台下发）可将 MIG 布局持久化（重启自动恢复，同
+> NVIDIA mig-parted 模式）；② 当前全整卡配置对跨机 TP/PP 节点
+> 是**保护机制**（A.6.1 堵点三：重启自动回整卡，不残留 MIG
+> 断 ring）——**跨机节点勿改此配置**。同时 Profile ID 跨重启
+> 漂移（实测重启前 4g48gb=5，重启后=9），**切分命令用短名语法
+> 勿用 Profile ID**。以下为实测验证的完整恢复序列。
 
 **① 停 gpu_exporter（必须先做）**
 
