@@ -71,6 +71,15 @@ func (m *manager) reconcile(ctx context.Context) {
 		}
 		cis := ciByPPU[card.PPU]
 		for j := range card.MIGs {
+			mig := card.MIGs[j]
+			if !ValidMigSpec(mig.Spec) {
+				// 容器内厂商 ppu-smi 无法解析 profile（"Not Found"）。
+				// 跳过 MIG 资源注册，但 card.MIGs 非空保证该卡不会注册整卡——
+				// 防止 MIG Enabled 卡被当整卡分配（SAIL 整卡上下文失败）。
+				klog.Warningf("card %d MIG device %d profile unresolvable (%q); skip MIG resource registration, whole-card registration suppressed",
+					card.PPU, mig.DevIdx, mig.Spec)
+				continue
+			}
 			inst := DeviceInstance{Card: card, MIG: &card.MIGs[j], GIID: -1}
 			// lci 输出与 -L 的 MIG 实例按序对齐（同源驱动枚举，实测一致）。
 			if j < len(cis) && cis[j].Spec == card.MIGs[j].Spec {

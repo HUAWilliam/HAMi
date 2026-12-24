@@ -58,6 +58,43 @@ func TestParseListPPUsEmpty(t *testing.T) {
 	}
 }
 
+// 容器内厂商 ppu-smi 无法解析 MIG profile（双节点 2026-12 实测）：
+// MIG 行显示 "Not Found" 而非 "MIG <spec>"。
+// 解析必须仍把该行归入卡的 MIGs（UUID 以 MIG- 开头），
+// 否则该卡被当整卡注册，分配后 SAIL 整卡上下文失败。
+const containerUnresolvedProfileOutput = `PPU 0: PPU-ZW810E (UUID: GPU-01de0215-4160-0526-0000-000020679c0e)
+    Not Found, Device 0 (UUID: MIG-30dcdec9-83db-4053-bdd8-30555f185356)
+    Not Found, Device 1 (UUID: MIG-39739d80-c962-47cc-885a-2725f5f443d4)
+PPU 1: PPU-ZW810E (UUID: GPU-01de0215-80f1-0212-0000-0000601b8e7a)
+`
+
+func TestParseListPPUsContainerUnresolvedProfile(t *testing.T) {
+	cards := ParseListPPUs(containerUnresolvedProfileOutput)
+	if len(cards) != 2 {
+		t.Fatalf("expected 2 cards, got %d", len(cards))
+	}
+	if len(cards[0].MIGs) != 2 {
+		t.Fatalf("card0 expected 2 MIGs (Not Found lines must be recognized), got %d", len(cards[0].MIGs))
+	}
+	if cards[0].MIGs[0].Spec != "Not Found" || cards[0].MIGs[0].UUID != "MIG-30dcdec9-83db-4053-bdd8-30555f185356" {
+		t.Fatalf("card0 mig0 mismatch: %+v", cards[0].MIGs[0])
+	}
+	if len(cards[1].MIGs) != 0 {
+		t.Fatalf("card1 should be whole, got %+v", cards[1])
+	}
+}
+
+func TestValidMigSpec(t *testing.T) {
+	if !ValidMigSpec("28u.4g48gb") {
+		t.Fatalf("28u.4g48gb should be valid")
+	}
+	for _, bad := range []string{"", "Not Found", "notfound", "has space", "has\ttab"} {
+		if ValidMigSpec(bad) {
+			t.Fatalf("%q should be invalid", bad)
+		}
+	}
+}
+
 func TestParseComputeInstancesRealOutput(t *testing.T) {
 	got := ParseComputeInstances(realLCIOutput)
 	want := []MigComputeInstance{

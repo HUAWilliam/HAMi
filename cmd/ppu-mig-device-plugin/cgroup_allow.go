@@ -77,21 +77,35 @@ func isContainerScope(name string) bool {
 	return strings.HasPrefix(name, "cri-containerd-") && strings.HasSuffix(name, ".scope")
 }
 
-// allow 幂等放行：devices.list 已含首个 major 视为已处理。
+// allow 幂等放行：逐个核对 devices.list，缺哪个 major 补哪个
+// （仅查首个 major 会漏追加新 major——如 RDMA uverbs 231，
+// 2026-12-24 实测 PPU 已放行的容器 scope 不会获得 231）。
 // scope 与容器销毁并发时写失败仅记 verbose 日志（本轮丢弃，下一轮
 // 扫描时该 scope 已消失，自然结束）。
 func (a *CgroupAllower) allow(scope string) {
 	if len(a.majors) == 0 {
 		return
 	}
+	// devices.list 不存在（新 scope）视为空清单：全部 major 待补。
+	var listStr string
 	if list, err := os.ReadFile(filepath.Join(scope, "devices.list")); err == nil {
-		for _, line := range strings.Split(string(list), "\n") {
-			// 已含目标 major 或全放行（特权容器如 kube-proxy 的
-			// devices.list 为 "a *:* rwm"，追加规则不进 list 且无意义）。
-			if strings.HasPrefix(line, "c "+a.majors[0]+":") || strings.HasPrefix(line, "a *:*") {
+		listStr = string(list)
+		// 特权容器（如 kube-proxy）devices.list 为 "a *:* rwm"，
+		// 追加规则不进 list 且无意义。
+		for _, line := range strings.Split(listStr, "\n") {
+			if strings.HasPrefix(line, "a *:*") {
 				return
 			}
 		}
+	}
+	var missing []string
+	for _, m := range a.majors {
+		if !listHasMajor(listStr, m) {
+			missing = append(missing, m)
+		}
+	}
+	if len(missing) == 0 {
+		return
 	}
 	allowPath := filepath.Join(scope, "devices.allow")
 	f, err := os.OpenFile(allowPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0)
@@ -100,14 +114,25 @@ func (a *CgroupAllower) allow(scope string) {
 		return
 	}
 	defer f.Close()
-	for _, m := range a.majors {
+	for _, m := range missing {
 		if _, err := fmt.Fprintf(f, "c %s:* rwm\n", m); err != nil {
 			// scope 正被销毁（短命容器/exec），正常竞态。
 			klog.V(4).Infof("cgroup allow: write %s: %v", allowPath, err)
 			return
 		}
 	}
-	klog.Infof("cgroup allow: allowed majors %v for %s", a.majors, filepath.Base(scope))
+	klog.Infof("cgroup allow: allowed majors %v for %s", missing, filepath.Base(scope))
+}
+
+// listHasMajor 报告 devices.list 是否已含指定字符设备 major。
+func listHasMajor(list, major string) bool {
+	prefix := "c " + major + ":"
+	for _, line := range strings.Split(list, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseMajors(s string) []string {

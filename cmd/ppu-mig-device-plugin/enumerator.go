@@ -104,13 +104,24 @@ func (e *Enumerator) run(ctx context.Context, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
-// ppu-smi -L 行格式（810E 实测）：
+// ppu-smi -L 行格式：
+//
+// 宿主（profile 可解析）：
 //
 //	PPU 0: PPU-ZW810E (UUID: GPU-01def208-c271-031a-0000-0000c057db66)
 //	    MIG 28u.4g48gb, Device 0 (UUID: MIG-03d894e9-6bd1-457a-97f1-b9de7422ec97)
+//
+// 容器内（厂商 ppu-smi 无法解析 profile，2026-12 双节点实测）：
+//
+//	    Not Found, Device 0 (UUID: MIG-03d894e9-6bd1-457a-97f1-b9de7422ec97)
+//
+// MIG 行以 "UUID 以 MIG- 开头" 识别（前缀宽松匹配），profile 名按原样保留；
+// 不可识别的 profile 在 main.reconcile 注册侧跳过，但卡绝不会再被注册为整卡
+// （否则 MIG Enabled 卡被当作整卡分配，SAIL 无法建立整卡上下文，
+// sglang 报 "CUDA error: invalid device ordinal"）。
 var (
 	listPPUCardRe = regexp.MustCompile(`^PPU (\d+): (\S+) \(UUID: (GPU-[0-9a-fA-F-]+)\)$`)
-	listPPUMigRe  = regexp.MustCompile(`^MIG (\S+), Device (\d+) \(UUID: (MIG-[0-9a-fA-F-]+)\)$`)
+	listPPUMigRe  = regexp.MustCompile(`^(.+?), Device (\d+) \(UUID: (MIG-[0-9a-fA-F-]+)\)$`)
 )
 
 // ParseListPPUs 解析 `ppu-smi -L` 输出。
@@ -130,14 +141,24 @@ func ParseListPPUs(out string) []CardInfo {
 				continue
 			}
 			idx, _ := strconv.Atoi(m[2])
+			spec := strings.TrimSpace(m[1])
+			if strings.HasPrefix(spec, "MIG ") {
+				spec = strings.TrimSpace(strings.TrimPrefix(spec, "MIG "))
+			}
 			cards[len(cards)-1].MIGs = append(cards[len(cards)-1].MIGs, MIGInstance{
-				Spec:   m[1],
+				Spec:   spec,
 				DevIdx: idx,
 				UUID:   m[3],
 			})
 		}
 	}
 	return cards
+}
+
+// ValidMigSpec 报告 profile 名是否可用于构造扩展资源名。
+// 空、含空白或 "Not Found"（容器内 ppu-smi 解析失败的占位）均不可用。
+func ValidMigSpec(spec string) bool {
+	return spec != "" && !strings.ContainsAny(spec, " \t") && !strings.EqualFold(spec, "notfound")
 }
 
 // ppu-smi mig -lci 数据行按两个及以上空白切列（实测 810E）。

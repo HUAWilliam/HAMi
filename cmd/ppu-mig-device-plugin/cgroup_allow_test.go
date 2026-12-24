@@ -56,13 +56,36 @@ func TestAllowSkipsAlreadyAllowed(t *testing.T) {
 	if err := os.MkdirAll(scope, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(scope, "devices.list"), []byte("c 1:3 rwm\nc 235:* rwm\n"), 0o644); err != nil {
+	// 已含全部目标 major：不写 devices.allow（幂等跳过）。
+	if err := os.WriteFile(filepath.Join(scope, "devices.list"), []byte("c 1:3 rwm\nc 235:* rwm\nc 510:* rwm\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a := NewCgroupAllower(dir, []string{"235", "510"}, time.Second)
 	a.allow(scope)
 	if _, err := os.Stat(filepath.Join(scope, "devices.allow")); !os.IsNotExist(err) {
-		t.Errorf("devices.allow should not be written when major already allowed, stat err=%v", err)
+		t.Errorf("devices.allow should not be written when all majors already allowed, stat err=%v", err)
+	}
+}
+
+// 已含部分 major（如 PPU 235）时，仅追加缺失 major（如 RDMA 231），
+// 已放行的不重复写。2026-12-24 逐 major 补齐语义。
+func TestAllowAppendsOnlyMissingMajor(t *testing.T) {
+	dir := t.TempDir()
+	scope := filepath.Join(dir, "cri-containerd-abc2.scope")
+	if err := os.MkdirAll(scope, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scope, "devices.list"), []byte("c 235:* rwm\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := NewCgroupAllower(dir, []string{"235", "231"}, time.Second)
+	a.allow(scope)
+	data, err := os.ReadFile(filepath.Join(scope, "devices.allow"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), "c 231:* rwm\n"; got != want {
+		t.Errorf("devices.allow = %q, want %q", got, want)
 	}
 }
 
