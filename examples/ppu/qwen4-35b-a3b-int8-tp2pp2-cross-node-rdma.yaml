@@ -1,0 +1,177 @@
+﻿# PPU 跨节点张量+流水线并行 RDMA 快速路径部署样例（sglang tp=2 + pp=2，
+# 双机各 2 卡，每 Pod ppu:2，RDMA 实测跑通版 2026-12-24）
+#
+# 与 TCP 版（qwen4-35b-a3b-int8-tp2pp2-cross-node.yaml）的差异：
+#   1. Pod 挂载 /dev/infiniband（hostPath，含 HCA 符号链接）；
+#   2. head.sh/worker.sh 增加 RDMA env：
+#      - NCCL_IB_HCA=mlx5_bond_1..5（5x200Gb RoCE 通道，排除 25G 管理口
+#        mlx5_bond_0）；
+#      - NCCL_SOCKET_IFNAME=bond4（OOB bootstrap/带外控制面走 TCP）；
+#      - NCCL_DEBUG=INFO（排障用，生产可关）。
+#
+# ============ 端口规划（hostNetwork，避让冲突，实测踩坑）============
+#   8866  本样例 head HTTP API（--port 8866）
+#   5050  dist-init-addr rendezvous（head 监听，worker 连接）
+#         ⚠ 不能用 5000：sglang serve 单卡/MIG pod 的内部 scheduler
+#         API 默认监听 5000（宿主进程 sglang::scheduler），若同节点
+#         有单卡 sglang 服务在跑，worker 连 dist-init 5000 会连到
+#         错误进程，报 "NCCL error: unhandled system error"
+#         （实测 2026-12-24：MIG pod 与 tp2pp2 共存时复现，换 5050 解决）
+#   8867  同节点单卡/MIG pod 的 HTTP API（见 mig-pod 样例，共存 OK）
+#
+# ============ 节点侧前置条件（缺一项则 RDMA fallback TCP 或报错）============
+#   1. /dev/infiniband/mlx5_bond_N -> uverbsN 符号链接：
+#      PCCL（PPU NCCL）按灵骏约定 open("/dev/infiniband/<HCA 名>")，
+#      而 MLNX_OFED 标准 devtmpfs 只有 uverbsN——需按 PCI 建符号链接
+#      （见 setup-ppu-rdma-symlinks.sh，自动推导版）。
+#      符号链接重启丢失（devtmpfs 重建），必须配 systemd 开机脚本
+#      （ppu-rdma-symlinks.service）自动重建。
+#   2. cgroup devices 放行 RDMA 字符设备 major 231（uverbs/umad/issm）：
+#      ppu-device-plugin 启动参数
+#      --cgroup-allow-majors=235,507,510,511,231。
+#   3. containerd LimitMEMLOCK=infinity（systemd override：
+#      /etc/systemd/system/containerd.service.d/limits.conf）——
+#      systemd 默认 64KB 时 ibv_create_qp 报 ENOMEM
+#      （"Cannot allocate memory"，实测 2026-12-24）。
+#   4. RoCE 交换机侧 MTU 4200 全路径一致
+#      （jumbo ping -M do -s 4172 全通）。
+#
+# ============ bench 实测（2026-12-24，9180 tok prompt / 128 tok 生成，热态均值）============
+#   - TCP 基线：  latency=3.40s gen=37.6 tok/s
+#   - RDMA（本样例）： latency=3.00s gen=42.7 tok/s（吞吐 +13.6%）
+#   PCCL 日志确认 NET/IB : Using [0]mlx5_bond_1 ... [4]mlx5_bond_5
+#   RoCE(400000)，跨机集合通信无 RAS 报错。
+#   TP4 跨节点版见 qwen4-35b-a3b-int8-tp4-cross-node-rdma.yaml
+#   （latency=2.42s gen=53.5 tok/s，+42.3%）。
+#
+# ============ 运维注意 ============
+#   sglang hang 时 kubectl delete --force 只删 API 对象，宿主 sglang
+#   进程残留会占卡占 QP，下次启动冲突。重启前先清残留：
+#     ps aux | grep sglang | grep -v grep | awk '{print $2}' | xargs kill -9
+#   （同节点有其他 sglang 服务时按 cmdline 端口区分，勿误杀）。
+#   需按环境替换：nodeSelector 节点名、dist-init-addr 网段、模型路径、
+#   api-key、宿主补丁路径（gemm int8 fallback patch）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen4-35b-tp2pp2-rdma-scripts
+  namespace: default
+data:
+  head.sh: |
+    #!/bin/bash
+    export NCCL_SOCKET_IFNAME=bond4
+    export NCCL_IB_HCA=mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4,mlx5_bond_5
+    export NCCL_DEBUG=INFO
+    echo "[head sglang rank0] serving tp2pp2 on 0.0.0.0:8866"
+    exec sglang serve \
+      --model-path /models/Qwen4-35B-A3B-INT8 \
+      --served-model-name qwen4-35b-a3b-int8-tp2pp2 \
+      --trust-remote-code \
+      --enable-multimodal \
+      --host 0.0.0.0 --port 8866 \
+      --api-key sk-qwen4-35b-tp2pp2-8866 \
+      --nnodes 2 --node-rank 0 --dist-init-addr 13.69.130.2:5050 \
+      --tp-size 2 --pp-size 2 \
+      --context-length 1048576 \
+      --max-running-requests 8 \
+      --attention-backend fa3 \
+      --disable-prefill-cuda-graph
+  worker.sh: |
+    #!/bin/bash
+    export NCCL_SOCKET_IFNAME=bond4
+    export NCCL_IB_HCA=mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4,mlx5_bond_5
+    export NCCL_DEBUG=INFO
+    echo "[worker sglang rank1] connecting dist-init 13.69.130.2:5050"
+    exec sglang serve \
+      --model-path /models/Qwen4-35B-A3B-INT8 \
+      --served-model-name qwen4-35b-a3b-int8-tp2pp2 \
+      --trust-remote-code \
+      --enable-multimodal \
+      --nnodes 2 --node-rank 1 --dist-init-addr 13.69.130.2:5050 \
+      --tp-size 2 --pp-size 2 \
+      --context-length 1048576 \
+      --max-running-requests 8 \
+      --attention-backend fa3 \
+      --disable-prefill-cuda-graph
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen4-35b-tp2pp2-rdma-head
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: 3028051601.cloud.j03.a3r301
+  hostNetwork: true
+  hostIPC: true
+  restartPolicy: Never
+  containers:
+  - name: sglang
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command: ["bash", "/scripts/head.sh"]
+    env:
+    - {name: SGLANG_WARMUP_TIMEOUT, value: "7200"}
+    - {name: SGLANG_USE_MODELSCOPE, value: "1"}
+    - {name: SGLANG_JIT_DEEPGEMM_PRECOMPILE, value: "0"}
+    - {name: SGLANG_SAIL_PLA_CUDA, value: "1"}
+    resources:
+      limits: {"alibabacloud.com/ppu": "2"}
+    volumeMounts:
+    - {name: models, mountPath: /models}
+    - {name: scripts, mountPath: /scripts}
+    - {name: dshm, mountPath: /dev/shm}
+    - {name: ib, mountPath: /dev/infiniband}
+    - {name: gemm-patch, mountPath: /usr/local/lib/python3.12/site-packages/sgl_kernel/gemm.py, subPath: gemm.py}
+    - {name: caps, mountPath: /dev/alixpu-caps}
+    - {name: imex, mountPath: /dev/alixpu-caps-imex-channels}
+    - {name: sep, mountPath: /dev/alixpu_sep}
+  volumes:
+  - {name: models, hostPath: {path: /bmcp/models}}
+  - {name: scripts, configMap: {name: qwen4-35b-tp2pp2-rdma-scripts, defaultMode: 0755}}
+  - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 4Gi}}
+  - {name: ib, hostPath: {path: /dev/infiniband, type: Directory}}
+  - {name: gemm-patch, hostPath: {path: /root/ppu-test/patch, type: Directory}}
+  - {name: caps, hostPath: {path: /dev/alixpu-caps, type: Directory}}
+  - {name: imex, hostPath: {path: /dev/alixpu-caps-imex-channels, type: Directory}}
+  - {name: sep, hostPath: {path: /dev/alixpu_sep, type: CharDevice}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen4-35b-tp2pp2-rdma-worker
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: 3026011201.cloud.703.a3r301
+  hostNetwork: true
+  hostIPC: true
+  restartPolicy: Never
+  containers:
+  - name: sglang
+    image: docker.io/library/asllm:qwen4-devel
+    imagePullPolicy: IfNotPresent
+    command: ["bash", "/scripts/worker.sh"]
+    env:
+    - {name: SGLANG_WARMUP_TIMEOUT, value: "7200"}
+    - {name: SGLANG_USE_MODELSCOPE, value: "1"}
+    - {name: SGLANG_JIT_DEEPGEMM_PRECOMPILE, value: "0"}
+    - {name: SGLANG_SAIL_PLA_CUDA, value: "1"}
+    resources:
+      limits: {"alibabacloud.com/ppu": "2"}
+    volumeMounts:
+    - {name: models, mountPath: /models}
+    - {name: scripts, mountPath: /scripts}
+    - {name: dshm, mountPath: /dev/shm}
+    - {name: ib, mountPath: /dev/infiniband}
+    - {name: gemm-patch, mountPath: /usr/local/lib/python3.12/site-packages/sgl_kernel/gemm.py, subPath: gemm.py}
+    - {name: caps, mountPath: /dev/alixpu-caps}
+    - {name: imex, mountPath: /dev/alixpu-caps-imex-channels}
+    - {name: sep, mountPath: /dev/alixpu_sep}
+  volumes:
+  - {name: models, hostPath: {path: /bmcp/models}}
+  - {name: scripts, configMap: {name: qwen4-35b-tp2pp2-rdma-scripts, defaultMode: 0755}}
+  - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 4Gi}}
+  - {name: ib, hostPath: {path: /dev/infiniband, type: Directory}}
+  - {name: gemm-patch, hostPath: {path: /root/ppu-test/patch, type: Directory}}
+  - {name: caps, hostPath: {path: /dev/alixpu-caps, type: Directory}}
+  - {name: imex, hostPath: {path: /dev/alixpu-caps-imex-channels, type: Directory}}
+  - {name: sep, hostPath: {path: /dev/alixpu_sep, type: CharDevice}}

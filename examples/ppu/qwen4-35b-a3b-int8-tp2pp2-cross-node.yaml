@@ -21,12 +21,13 @@
 #   3. env：SGLANG_SAIL_PLA_CUDA=1（SAIL PLA CUDA 兼容层）等 4 项；
 #   4. hostIPC: true（sglang 进程间共享内存）；
 #   5. 双节点模型目录一致（hostPath /bmcp/models）。
-# 网络说明：当前跨机 pp 走以太网 TCP（NCCL_SOCKET_IFNAME=bond4，
-#   实测 ~408MB/s）。机器具备 RDMA 硬件（BlueField-3 ConnectX-7，
-#   mlx5_bond_0..5，200Gb IB 全 Active）但 Pod 未挂 /dev/infiniband，
-#   NCCL 自动 fallback TCP。RDMA 优化（待验证）：hostPath 挂
-#   /dev/infiniband + NCCL_IB_HCA=mlx5_bond_X 走 IB verbs；或引入
-#   灵骏 RDMA device plugin 做 rdma 资源化管理（需组件制品）。
+# 网络说明：本样例跨机 pp 走以太网 TCP（NCCL_SOCKET_IFNAME=bond4，
+#   实测 ~408MB/s）。RDMA 已验证可用（2026-12-24 实测）：
+#   RDMA 版见 qwen4-35b-a3b-int8-tp2pp2-cross-node-rdma.yaml
+#   （挂 /dev/infiniband + NCCL_IB_HCA=mlx5_bond_1..5，吞吐 +13.6%；
+#   TP4 跨节点版 qwen4-35b-a3b-int8-tp4-cross-node-rdma.yaml，+42.3%）。
+#   RDMA 节点前置：HCA→uverbs 符号链接 + cgroup majors 231 +
+#   containerd LimitMEMLOCK=infinity（详见 RDMA 版注释）。
 # 需按环境替换：nodeSelector 节点名、dist-init-addr 网段、模型路径、
 #   api-key、宿主补丁路径。
 apiVersion: v1
