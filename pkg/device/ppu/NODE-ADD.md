@@ -382,10 +382,20 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
       分散，与 binpack 组合区分明确）；
     - m5 MIG ppu-28u.4g48gb:1 ✓（candidates=4 MIG 池，picked
       -3@1，Idx=17 CustomInfo.ppuCard=1）；
-    - m6 节点策略（无 nodeSelector）✓（810E score 6.63 vs
-      node2 3.47，低分优先选 node2，语义与设计一致）；
-    - 全部 bind 成功+节点锁 set/release 正常+pod 删除后
-      cache cleanup 即时；
+  - m6 节点策略（无 nodeSelector）✓（810E score 6.63 vs
+    node2 3.47，低分优先选 node2，语义与设计一致）；
+  - m7 **topology-aware（2026-12-24 补测，node1 定向）** ✓
+    （TP4 worker 占 ppu-2/10 排除后 12 候选：ppu:2 落 ICN2
+    双链路对 ppu-8+ppu-11@200 分——12 个并列最优之一，两两
+    总分最高；ppu:1 单卡反向落边缘卡 ppu-9@209 分——与空闲
+    候选总分最低，黄金枢纽 ppu-4/5/7@708 分避开留给多卡任务；
+    `Fit picked` 决策分+hint 可解释（"single=lowest total,
+    multi=highest pair sum, -1=annotation missing"）；node
+    lock 竞争重试 3 轮每轮同选（决策确定性）；拓扑三档
+    200×16/100×24/1×80 对差异显著；ICN2 vs SYS 卡对的 TP2
+    性能量化待单机 P1-1 顺带实测）；
+  - 全部 bind 成功+节点锁 set/release 正常+pod 删除后
+    cache cleanup 即时；
 - **已知差异（非阻塞）**：node2 无 `ppu-28u.4g48gb` 资源（未切
   MIG，布局选择）；exporter 31 族（applied 族需 manager DS，未
   部署不出现属正常）；`ppu-smi mig -lci` 每 10s 报 exit 6（无
@@ -503,6 +513,7 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | 受限 SA exporter 仍无 layout/applied 族 | ClusterRole 漏 `nodes list` → `get nodes -o name`（node_name 自动检测）403 静默失败 | RBAC 补 `list` verb（v2.1 起 `--node-name` 默认 hostname 不再依赖该调用） |
 | 批量并发创建 N 副本就绪慢（~30s/个），`BindingFailed: node lock contention` 刷屏 | HAMi 节点锁设计：bind 后节点锁 30s 防并发双占，同节点绑定串行化 | **非故障**：等 N×30s；急用分批创建或临时 `hami.io/node-scheduler-policy: spread`；勿重启 scheduler（会丢锁重赛） |
 | node2 manager 误删 810E 的整卡 Pod（跨节点驱逐） | manager `pods_on_cards` 拉全集群 pod 无 nodeName 过滤，两节点卡号重叠（都有卡 0/1）时误判"占用目标卡" | 已修（manager.py 补 `spec.nodeName != node` 跳过）；多机上线前必用修复版 |
+| 跨机 TP/PP 首个集合 kernel hang（RAS `kernel begins at 0 may hang in polling`）或 worker all_reduce 崩 `NCCL error` | **节点任一卡处于 MIG mode 即破坏 PCCL 全局 ring graph**（无进程、不在通信组也断链；DEPLOY.md §A.6.1 堵点三，双节点 TP4 决定性实验实锤） | 跨机 TP/PP 节点禁开 MIG mode：先 `systemctl stop gpu_exporter` 再 `ppu-smi -i N -mig 0`；MIG 节点只跑单机推理 |
 | manager 切分成功但新 MIG 不注册（allocatable 无新资源，Pod Pending） | plugin ListAndWatch 不动态增发设备（§C.10③），apply_changes 原缺 restart | 已修（verify 后 `systemctl restart ppu-mig-device-plugin`，失败记 state=error） |
 | 远端跑 .sh 报 `$'\r': command not found` 逐行炸 | repo 在 Windows 工作区（git autocrlf）→ put 上去的脚本带 CRLF | build 链已加 `sed -i 's/\r$//'` 规范化（打包前统一 LF）；手工 put 的 .sh 到远端先 sed 一遍 |
 | 修 manager 后清 error state 反而业务 Pod 被删（二次事故） | 竞态：旧版 manager 还在 30s 循环，state 被清后立刻走 apply（带着旧 bug） | **顺序铁律：先 restart DS（换修复版）→ 再清 state**；清 state 用 `kubectl annotate node <n> <key>-`（带 node 前缀，漏前缀静默失败） |
@@ -515,7 +526,11 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 
 ---
 
-版本：v1.5（2026-12-23，E.5 跨机 pp 收官：vllm 0.27 双机
+版本：v1.6（2026-12-24，E.2 补 m7 topology-aware 实测：ppu:2
+落 ICN2 对 ppu-8+11@200 分、ppu:1 反向落边缘 ppu-9@209 分，
+决策分+hint 可解释；G 节 +1 速查行：跨机 TP/PP 节点禁开 MIG
+mode——双节点 TP4 决定性实验实锤 MIG mode 卡断 PCCL 全局
+ring（DEPLOY.md §A.6.1 堵点三））。v1.5：E.5 跨机 pp 收官：vllm 0.27 双机
 pipeline parallel（ray backend）全链实测，ray 集群 2 节点
 2 GPU、pp=2 双卡加载、:8001 服务 + gen 冒烟全绿；G 节 +6
 速查行（ray 后端/dev-shm/wait 判据/worker 保活/plugin

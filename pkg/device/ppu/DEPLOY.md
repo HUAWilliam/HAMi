@@ -1099,12 +1099,34 @@ checkpoint 一致。v1 备份留于 `ppu-smi-exporter.py.v1`。
   按整卡查询，MIG 实例查不到对端类型** → 通道协商失败 →
   rank0 假成功（all_reduce 返回本地值）/ rank1 死等。**与 cap
   挂载方式无关**；
-- **两堵点修任一即可解锁**（厂商侧，详见问题报告
+- **堵点三（2026-12-24 第四轮双节点实测新增，跨机整卡场景）：
+  MIG mode 卡存在即破坏跨机整卡 PCCL 集合通信**：节点任一卡
+  处于 MIG mode（**无进程、不在通信组**）时，跨机整卡 TP/PP
+  的 PCCL ring build 后**首个集合通信 kernel 即 hang**（RAS
+  `kernel begins at 0 may hang in polling`，4 rank 中 1
+  rank hang、communicator 数据只到 2/4 rank）；或 worker
+  pynccl `all_reduce` 直接崩 "NCCL error: unhandled system
+  error"。机制：PCCL 初始化扫节点全部 16 卡建全局 ring
+  graph，任一 MIG 化卡断链——与堵点一/二不同场景（那两个是
+  MIG 实例自身通信；本条受害的是**整卡**跨机通信）。决定性
+  实验链：TP4 跨机（16 卡全整卡）成功 53.5 tok/s → MIG 恢复
+  （双节点 PPU 0/1 MIG 化）后三连败：删 MIG pod 无效（与进程
+  无关）→ node2 全 disable + node1 PPU0 disable 仍挂（**单卡
+  MIG 残留即断链**，kernel 0 hang）→ node1 PPU1 也 disable
+  （16 卡全整卡）成功（热态 2.23s/57.4 tok/s）。
+  **规则：参与跨机 TP/PP 的节点禁开 MIG mode**
+  （`ppu-smi -i N -mig 0`，disable 前先
+  `systemctl stop gpu_exporter`）；单机 MIG pod 独立推理
+  （TP=1）不受影响；MIG mode 重启即丢（易失），重启自然回
+  整卡不残留；
+- **堵点一/二修任一即可解锁双 MIG 聚合**（厂商侧，详见问题报告
   `PPU-MIG-MULTI-DEVICE-ISSUE.md` v1.4；
   堵点二新证据建议补入 v1.5：PCCL `pcclGetPpuDevInfo` 不支持
-  MIG 实例对端发现）；
+  MIG 实例对端发现；**堵点三建议补 v1.6**：整卡跨机场景受
+  MIG mode 卡拖累，PCCL 全局 ring graph 未排除 MIG 化卡）；
 - **MIG 半卡适用边界**：≤43GB 模型单实例部署 + **多服务并发
-  （每 Pod 1 实例，当前推荐模式）**。80B 级权重请用整卡 96GB
+  （每 Pod 1 实例，当前推荐模式）**，但**所在节点禁参与跨机
+  TP/PP（堵点三）**。80B 级权重请用整卡 96GB
   （单卡或 tp=2 双卡）。
 
 **CVD 解析语义速查（15 case 矩阵实测，ppu-smi v1.31 / asllm 2.2.1）**：
