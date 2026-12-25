@@ -496,6 +496,60 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
    `ray start` daemon 化后脚本退出=容器退出=raylet 被杀；
    **禁 `exec ray status`**（跑完即退）。
 
+- **E.6 混部双组并发**（2026-12-25，P1-3，TP4 跨机 +
+  tp2pp2-mix 跨机双组同节点，**完成**）：
+  - **调度层双组并存零冲突 ✓**：TP4（node1/node2 各
+    ppu:2）+ mix（node1/node2 各 ppu:2）4 pod 并发调度全
+    成功、**卡互斥无双占**（注解逐 pod 核对：TP4=0/2、
+    mix=10/1，同节点 4 卡分属两组互不侵占）；TP4 在 mix
+    启动期间服务正常（bench 2.4s）；**混部卡规划只需
+    端口避让**（TP4: 8866/dist-init 5050；mix: 8865/
+    dist-init 5051——sglang serve 内部 scheduler API
+    占 5000，5000/5050 不可复用）；
+  - **SIGKILL 残留毒节点（C.9/C.11 复现+重大扩展实锤）**：
+    - **node1 事件（午前）**：昨日堵点三排障链的
+      `--force` 清理残留（ppu-smi index 0/7/15 假
+      util 100%+1MiB 无进程）→ mix worker PCCL init
+      三连 hang（**含单组重启仍 hang——两组 PCCL
+      冲突假说被否决**）→ 14:30 node1 reboot 全清；
+    - **node2 事件（午后）**：排障中 `kill -9` mix
+      worker + 双 `--force delete` mix head/worker →
+      node2 卡 3/8 残留（假 util + reset 后 context
+      显形 145MiB）；
+    - **脏卡是节点级毒药（比"避让"认知更深一层）**：
+      mix head 分到**干净卡 10/1**（nouse-ppu-uuid 避开
+      残留 3/8）→ init 仍报 `HW under unreliable
+      state` 退出——**PCCL ring build 扫全节点卡，
+      碰任一残留卡即整组失败；避让无效，脏卡必须清**；
+      TP4 warmup 同因 22 分钟无日志 hang；
+    - 软 reset 复现 C.9 死路：`Modify device error due
+      to previous errors`；**假 util 会消退但 context
+      仍挡 init——ppu-smi 干净 ≠ 卡可用**；
+  - **操作纪律强化（C.11 铁律再确认，本次排障作者
+    自己踩坑）**：**禁 `kill -9`/`pkill -9` sglang；
+    禁 `kubectl delete --force --grace-period=0`**
+    ——hang/死锁进程一律普通 delete（SIGTERM 30s
+    优雅退，驱动清理路径走完）；**动手前必查目标
+    pod 实时注解确认占卡**（本次排障未查注解猜错卡，
+    nouse 避错方向）；残留唯一可靠清法=整机 reboot；
+  - **双组并发 bench ✓（P1-3 完成，干净环境收官）**：
+    - 双组同时启动（15:36 apply → 15:41 双
+      ready，**5 分钟两组并发冷启动**——同节点
+      PCCL init/warmup 无互斥）；
+    - **单独基线**（对照组 idle 待命，3 轮升温中
+      round3）：TP4 3.02s/42.4 tok/s、mix
+      3.16s/40.5 tok/s；
+    - **并发压测**（两组同时压，3 轮）：TP4
+      AVG 2.58s/50.0 tok/s（round3 2.36s/
+      54.2）、mix AVG 3.20s/40.0 tok/s
+      （round3 3.04s/42.1）；
+    - **结论：双组并发衰减很小（对历史热态基线
+      TP4 57.4/mix 45.8 约 6-13%，含升温口径
+      差），RDMA bond_1-5 五通道带宽充裕，两组
+      PCCL ring graph 各走各路无显著竞争；总吞吐
+      单组 57.4 → 双组 ~90（+57%）——混部收益
+      远大于衰减**；
+
 ## F. 验收清单
 
 - [ ] A 节预检表 11 项全绿（cgroup 版本/containerd/kubelet 与基线一致）
@@ -521,6 +575,7 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 | 切分报 `No MIG-enabled devices found` 但 `-mig 1` 报 in use | pg-exporter 持有 fd 挡启用（用户态报错误导） | 先 `systemctl stop gpu_exporter`（§C.10 ①） |
 | Pod `Completed` + umd `HW under unreliable state` / `hggcErrorDevicesUnavailable` | PCCL 死锁进程被 `pkill -9` 强杀，实例 context + 硬件状态残留（§C.11） | 删 Pod 重试调度到干净实例；根治走 A.3 recreate-mig 或重启；**预防：死锁进程用容器级 stop，禁 pkill -9** |
 | 卡 `ppu-smi -r` 报 active processes 但 Processes=None | 驱动 context 内部计数残留（§C.9/§C.11），reset 被挡死循环 | 实例级重建（A.3 recreate-mig）或整机重启 |
+| 混部多组：干净卡上的组也 init 退出（`HW under unreliable state`）或 warmup 长时间无日志 | 同节点存在 SIGKILL 残留卡——**PCCL ring build 扫全节点卡，脏卡是节点级毒药，`nouse-ppu-uuid` 避让无效**（E.6 实锤，C.9/C.11 扩展） | 软 reset 死路（Modify device error）→ 整机 reboot；**预防：禁 kill -9/`--force` delete，hang 进程普通 delete；假 util 消退 ≠ 卡可用** |
 | nerdctl 手工容器清理误杀 k8s 业务 Pod（exit 137） | `nerdctl ps` 列出全部容器含 k8s，按镜像 grep 未排除（§C.12） | 清理命令必须 `grep -v 'k8s://'`；受害 Never Pod 需 delete + re-apply |
 | 重启后 MIG Pod 调度成功但容器报 `No accelerator` / `Failed to infer device type` | plugin systemd 自启**早于 MIG 重建**，只注册整卡资源，MIG 资源不会动态注册（§C.10 ③） | MIG 重建后**必须 `systemctl restart ppu-mig-device-plugin`**；核对 serving 日志含 `ppu-28u.4g48gb (4 devices)` |
 | 疑似"注入失败"：pod spec 里无 CUDA_VISIBLE_DEVICES/设备挂载 | kubelet 的 device plugin 注入在 **CRI 层**，pod spec 永远是裸的（§C.10 排障铁律） | `kubectl exec <pod> -- env \| grep VISIBLE` 验证；或读 kubelet checkpoint 的 `AllocResp` |
@@ -544,7 +599,16 @@ assigned`，设计使然：nodeName 绕过 extender 打分）。
 
 ---
 
-版本：v1.8（2026-12-24，E.3b ppu:2 多卡并发矩阵全绿（P1-2：
+版本：v1.9（2026-12-25，E.6 混部双组并发（P1-3 完成）：
+调度层零冲突+端口避让规划+双组并发 bench——**衰减 6-13%
+（含升温口径差），总吞吐 +57%（57.4→~90 tok/s），混部
+收益远大于衰减**；**SIGKILL 残留节点级毒药实锤**——
+C.9/C.11 复现+扩展：干净卡上的组也被拖死（ring build 扫
+全节点卡，避让无效）、假 util 消退 ≠ 卡可用、软 reset
+死路、唯一清法=整机 reboot；操作纪律强化（禁 kill -9/
+`--force` delete、hang 进程普通 delete、动手前必查实时
+注解））。
+v1.8（2026-12-24，E.3b ppu:2 多卡并发矩阵全绿（P1-2：
 6 并发互斥/占满/溢出/回落 + 卡对模式与核对铁律）；plugin/
 manager/exporter 全 Pod 化收官——双节点退役 systemd unit
 已删，exporter DS 恢复（9402 双节点 535/515 指标））。
