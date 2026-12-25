@@ -95,7 +95,7 @@ kubectl get ds -n kube-system | grep ppu
 #   期望：ppu-mig-device-plugin-ds / ppu-smi-exporter-ds
 #         （+ ppu-mig-manager）全部 2/2（节点数即副本数）
 
-kubectl logs -n kube-system -l app=ppu-mig-device-plugin --tail=3 | grep serving
+kubectl logs -n kube-system -l app.kubernetes.io/component=hami-ppu-device-plugin --tail=3 | grep serving
 #   期望：serving alibabacloud.com/ppu on .../alibabacloud.com-ppu.sock (N devices)
 
 kubectl describe node <node> | grep -A4 Allocatable | grep ppu

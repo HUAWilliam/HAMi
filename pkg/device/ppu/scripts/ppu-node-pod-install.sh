@@ -38,6 +38,6 @@ echo
 echo "== 验收 =="
 sleep 8
 kubectl get ds -n kube-system | grep ppu- || true
-kubectl logs -n kube-system -l app=ppu-mig-device-plugin --tail=3 2>/dev/null | grep serving || true
+kubectl logs -n kube-system -l app.kubernetes.io/component=hami-ppu-device-plugin --tail=3 2>/dev/null | grep serving || true
 echo
 echo "完成。后续升级：ctr import 新镜像 + kubectl rollout restart ds（秒级无损）。"

@@ -25,15 +25,15 @@ metadata:
   name: ppu-mig-device-plugin-ds
   namespace: kube-system
   labels:
-    app: ppu-mig-device-plugin
+    app.kubernetes.io/component: hami-ppu-device-plugin
 spec:
   selector:
     matchLabels:
-      app: ppu-mig-device-plugin
+      app.kubernetes.io/component: hami-ppu-device-plugin
   template:
     metadata:
       labels:
-        app: ppu-mig-device-plugin
+        app.kubernetes.io/component: hami-ppu-device-plugin
     spec:
       priorityClassName: system-node-critical
       hostNetwork: true
