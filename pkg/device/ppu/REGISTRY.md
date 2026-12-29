@@ -28,6 +28,9 @@
 - 版本号约定：镜像/Chart appVersion 统一为 `v2.11.0-ppu.3`，Chart
   version 为不带 `v` 的 `2.11.0-ppu.3`；`asllm-ppu` 推理镜像使用完整
   版本链 tag（见下表）。
+- v2.11.0-ppu.3 发布时已清理 Harbor 中无 tag 的旧构建残留（旧主镜像与
+  旧 chart digest）；当前有效制品以 §2 表和 digest 为准，部署后建议
+  用实际拉取 digest 核对。
 
 ## 2. Tag 总表
 
@@ -41,10 +44,10 @@
 
 **关键点**：
 
-- v2.11.0-ppu.3 全部镜像改为**干净 Ubuntu 24.04 基础层 + 最新源码编译二进制**
-  的扁平多阶段构建，不再在旧 HAMi 镜像上 commit/叠加历史层；镜像解压体积：
+- v2.11.0-ppu.3 全部镜像采用**干净 Ubuntu 24.04 基础层 + 最新源码编译
+  二进制**的构建，不依赖旧 HAMi 基础镜像；镜像解压体积：
   主镜像 322.8MB（压缩 91.4MiB）、plugin 镜像 146.5MB（压缩 44.7MiB）、
-  manager 运行时 87.65MB，离线导入体积显著小于 ppu.2。
+  manager 运行时 87.65MB，离线导入体积小。
 - exporter **无独立镜像**：`ppu-smi-exporter-ds` 复用
   `hami-ppu-device-plugin` 镜像，通过 `hostPID`+`privileged`+`nsenter`
   在宿主 PID 1 命名空间执行 `/root/ppu-test/ppu-smi-exporter.py`；宿主
@@ -62,7 +65,7 @@
 - `Chart.yaml`：`name: hami-ppu`、`version: 2.11.0-ppu.3`、
   `appVersion: 2.11.0-ppu.3`；
 - `values.yaml`：
-  - `nameOverride: hami`（保持资源名 `hami-scheduler`/`hami-webhook` 与
+  - `nameOverride: hami`（保持资源名 `hami-scheduler`、webhook 配置名与
     `app.kubernetes.io/name: hami` 标签，ServiceMonitor 选择器不变）；
   - `devicePlugin.enabled: false`（PPU 设备上报由独立
     `hami-ppu-device-plugin` DS 承担）；
@@ -77,22 +80,32 @@
 # 1) 登录 registry（OCI 拉取同样需要凭证）
 helm registry login registry.pubdev.cloud -u <user> --password-stdin
 
-# 2) 安装/升级（release 名固定 hami，保持与存量资源及监控标签一致）
+# 2) 安装/升级（release 名固定 hami，保持与存量资源及监控标签一致；
+#    PPU 建议 nodeLockExpire=30s，默认 5m 会拉长同节点串行绑定间隔）
 helm upgrade --install hami \
   oci://registry.pubdev.cloud/ai-platform/hami-ppu \
-  --version 2.11.0-ppu.3 -n kube-system --wait
+  --version 2.11.0-ppu.3 -n kube-system \
+  --set scheduler.nodeLockExpire=30s \
+  --wait --timeout 10m
 
 # 3) 如节点不能直接拉私有仓库，加 imagePullSecrets
 helm upgrade --install hami \
   oci://registry.pubdev.cloud/ai-platform/hami-ppu \
-  --version 2.11.0-ppu.3 -n kube-system --wait \
-  --set global.imagePullSecrets[0]=regcred
+  --version 2.11.0-ppu.3 -n kube-system \
+  --set global.imagePullSecrets[0]=regcred \
+  --set scheduler.nodeLockExpire=30s \
+  --wait --timeout 10m
 
 # 4) 验收
 helm get manifest hami -n kube-system | grep -E 'image:'
 # 期望含 hami-ppu:v2.11.0-ppu.3、kube-scheduler:v1.28.15、kube-webhook-certgen:v1.6.9
-kubectl -n kube-system get pods | grep -E 'hami-(scheduler|webhook)'
-# 期望 hami-scheduler-* 2/2 Running、hami-webhook-* 1/1 Running
+kubectl -n kube-system get deploy/hami-scheduler
+kubectl -n kube-system get pods | grep hami-scheduler
+# 期望 hami-scheduler-* 2/2 Running（容器 kube-scheduler + vgpu-scheduler-extender；
+# admission webhook 由同一 scheduler 服务提供，不单独部署 Pod）
+# 同时确认 webhook 配置与准入策略已注册
+kubectl get mutatingwebhookconfiguration | grep -i hami
+kubectl get validatingadmissionpolicy hami-webhook 2>/dev/null || true
 ```
 
 > 完全离线环境仍可使用离线包 `hami-ppu-2.11.0-ppu.3.tgz` + `values-ppu.yaml`
@@ -104,63 +117,148 @@ kubectl -n kube-system get pods | grep -E 'hami-(scheduler|webhook)'
 
 - 宿主 `/root/ppu-test/` 脚本：
   `ppu-smi-exporter.py`、`ppu-mig-manager.py`、`ppu-mig-planner.py`、
-  `ppu-mig-ctl.sh`（离线包 `install.sh` 会安装并软链 `/usr/local/bin/ppu-mig-ctl.sh`）；
+  `ppu-mig-ctl.sh`（离线包 `install.sh` 安装到 `/root/ppu-test/` 并软链
+  `/usr/local/bin/ppu-mig-ctl.sh`）；
 - `/etc/kubernetes/ppu-node.conf` 受限 kubeconfig（plugin annotator 必需）；
 - 宿主 PPU SDK lib `/opt/pg1/targets/x86_64-linux/lib`（MIG 识别必需，
   DS 挂入容器 `/opt/ppu-sdk/lib`）。
 
-**镜像准备**（两种方式二选一；现有 DS 清单仍引用本地名，便于离线包兼容）：
+**镜像准备**（两种方式二选一）：
+
+**方式 A：直接使用 registry 完整镜像名（联网环境推荐）**
 
 ```bash
-# 方式 A：从 registry 拉取后映射到清单本地名
+# 在 kube-system 创建私有仓库拉取凭证（节点不能匿名拉取时必需）
+kubectl -n kube-system create secret docker-registry regcred \
+  --docker-server=registry.pubdev.cloud \
+  --docker-username=<user> --docker-password=<password> || true
+
+# 先按仓库样例创建 DS，再把镜像切换到新版本 registry 完整名
+kubectl apply -f examples/ppu/ppu-device-plugin-ds.yaml
+kubectl apply -f examples/ppu/ppu-smi-exporter-ds.yaml
+kubectl -n kube-system set image ds/ppu-mig-device-plugin-ds \
+  plugin=registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3
+kubectl -n kube-system set image ds/ppu-smi-exporter-ds \
+  exporter=registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3
+
+# 为上述 Pod 补充 imagePullSecrets（已配置节点级 registry 凭证可跳过）
+for ds in ppu-mig-device-plugin-ds ppu-smi-exporter-ds; do
+  kubectl -n kube-system patch ds "$ds" --type=merge \
+    -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"regcred"}]}}}}'
+done
+
+# manager（先执行部署编排，再切到新运行时镜像）
+bash pkg/device/ppu/scripts/ppu-mig-ds-deploy.sh
+kubectl -n kube-system set image ds/ppu-mig-manager \
+  manager=registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3
+# 若脚本生成时 Pod 还引用本地名且未导入，可补拉取凭证后 rollout restart
+kubectl -n kube-system rollout restart ds/ppu-mig-manager
+```
+
+**方式 B：使用本地兼容名（离线包 / 拉取后 retag）**
+
+```bash
+# 离线包节点目录 images/ 下导入（k8s.io namespace，kubelet 可见）
+ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.3.tar
+ctr -n k8s.io images import images/hami-ppu-manager-runtime-v2.11.0-ppu.3.tar
+
+# 或从 registry 拉取后映射到仓库样例默认的本地名
 ctr -n k8s.io images pull --user <user>:<password> \
   registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3
 ctr -n k8s.io images tag \
   registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3 \
   docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.3
 
-# manager 运行时（仅启动器）
 ctr -n k8s.io images pull --user <user>:<password> \
   registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3
 ctr -n k8s.io images tag \
   registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3 \
   docker.io/library/hami-ppu-manager-runtime:v2.11.0-ppu.3
-
-# 方式 B：离线包/导出 tar
-# ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.3.tar
-# ctr -n k8s.io images import <manager-runtime.tar>
 ```
 
-**部署 DS**（集群级；首次 apply 前确保旧 systemd 单元已停用，防双跑）：
+**部署与验收**（首次 apply 前确保存量节点旧 systemd 单元已停用，防双跑；
+方式 A 已在上节 apply，方式 B / 离线包按下面执行）：
 
 ```bash
 # device plugin + ppu-smi-exporter（两者都复用 device-plugin 镜像）
 kubectl apply -f examples/ppu/ppu-device-plugin-ds.yaml
 kubectl apply -f examples/ppu/ppu-smi-exporter-ds.yaml
 
-# MIG manager（SA/RBAC/Secret/DS + 宿主 kubeconfig；master 跑一次）
+# MIG manager（SA/RBAC/Secret/DS + 宿主 kubeconfig；控制平面跑一次）
 bash pkg/device/ppu/scripts/ppu-mig-ds-deploy.sh
+# 方式 A 需把 manager 切到 registry 完整名（方式 B 使用导入的本地名则跳过）：
+kubectl -n kube-system set image ds/ppu-mig-manager \
+  manager=registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3
+
+# 等待滚动完成
+kubectl -n kube-system rollout status ds/ppu-mig-device-plugin-ds --timeout=120s
+kubectl -n kube-system rollout status ds/ppu-smi-exporter-ds --timeout=120s
+kubectl -n kube-system rollout status ds/ppu-mig-manager --timeout=120s
 
 # 验收
 kubectl -n kube-system get ds | grep -E 'ppu-mig-device-plugin-ds|ppu-smi-exporter-ds|ppu-mig-manager'
-kubectl -n kube-system get pods -l app.kubernetes.io/component=hami-ppu-device-plugin -o wide
+kubectl -n kube-system get pods -o wide | grep -E 'ppu-mig-device-plugin|ppu-smi-exporter|ppu-mig-manager'
 kubectl logs -n kube-system -l app.kubernetes.io/component=hami-ppu-device-plugin --tail=3 | grep serving
-curl -s 127.0.0.1:9402/metrics | grep ppu_up
+kubectl describe node <node> | grep -A4 Allocatable | grep ppu
+curl -s 127.0.0.1:9402/metrics | grep ppu_up   # 每节点期望 1
 ```
 
-**升级/回滚**：先更新节点镜像 tag（方式 A/B），再滚动：
+**升级/回滚**：先在每节点准备新版本镜像（方式 A 直接指向 registry；
+方式 B 导入新 tar 或拉取后 retag），再滚动并验收：
 
 ```bash
+# 方式 A：切换 DS 到新版本 registry 完整名
+kubectl -n kube-system set image ds/ppu-mig-device-plugin-ds \
+  plugin=registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3
+kubectl -n kube-system set image ds/ppu-smi-exporter-ds \
+  exporter=registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3
+kubectl -n kube-system set image ds/ppu-mig-manager \
+  manager=registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3
+
+# 方式 B：导入新版本 tar（清单本身已引用 ppu.3 本地名时无需 set image）
+# ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.3.tar
+# ctr -n k8s.io images import images/hami-ppu-manager-runtime-v2.11.0-ppu.3.tar
+
+# 宿主脚本同步更新后滚动重启（install.sh 或手工替换 /root/ppu-test/）
 kubectl -n kube-system rollout restart ds/ppu-mig-device-plugin-ds
 kubectl -n kube-system rollout restart ds/ppu-smi-exporter-ds
-# 宿主脚本同步更新后需重启 manager DS（nsenter 执行宿主脚本）：
 kubectl -n kube-system rollout restart ds/ppu-mig-manager
+
+# 单组件回滚（镜像需已在节点存在或 registry 可达）
+kubectl -n kube-system rollout undo ds/ppu-mig-device-plugin-ds
 ```
 
-> 若希望 DS 清单直接引用 registry 完整名，可用
-> `kubectl -n kube-system set image ds/ppu-mig-device-plugin-ds plugin=registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3`
-> （`ppu-smi-exporter-ds` 容器名 `exporter`、`ppu-mig-manager` 容器名
-> `manager` 同理）；使用私有仓库时同时补 `imagePullSecrets`。
+**调度冒烟（升级/部署后建议执行）**：
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ppu-smoke-ppu3
+spec:
+  restartPolicy: Never
+  containers:
+  - name: c
+    image: registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.3
+    imagePullPolicy: IfNotPresent
+    command: ["sleep", "60"]
+    resources:
+      limits:
+        alibabacloud.com/ppu: "1"
+EOF
+kubectl get pod ppu-smoke-ppu3 -w
+kubectl get pod ppu-smoke-ppu3 -o jsonpath='{.metadata.annotations.hami\.io/ppu-devices-allocated}{"\n"}'
+# 期望 Running 且输出 <node>-ppu-N,ppu,98304,100:;
+# 离线环境/节点未预置该镜像时：改用节点已有本地镜像，或在 default namespace 配置拉取凭证
+kubectl delete pod ppu-smoke-ppu3 --wait=true
+```
+
+> **节点锁说明**：`hami.io/mutex.lock` 是带过期时间的节点级租约（本发行
+> 推荐 `scheduler.nodeLockExpire=30s`）。已调度完成的 Pod 删除后锁注解会
+> 保留到租约过期，下一次调度自动清理/接管；若某 Pod 长期卡在 Pending
+> 且 `hami.io/bind-phase=allocating`（如卷挂载失败），会持有过期锁并导致
+> 同节点新 Pod 报 `node lock contention`，应先修复或清理该异常 Pod。
 
 ## 5. 推理镜像部署（asllm-ppu）
 

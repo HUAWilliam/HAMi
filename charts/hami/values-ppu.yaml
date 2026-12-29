@@ -24,8 +24,9 @@ devicePlugin:
   enabled: false
 
 # PPU 说明：PPU 的设备上报由自研 hami-ppu-device-plugin 承担
-# （v2.11.0-ppu.2 起为 DaemonSet 部署，见 pkg/device/ppu/NODE-ADD.md §C.14），
+# （v2.11.0-ppu.3 使用 DaemonSet 部署，见 pkg/device/ppu/NODE-ADD.md §C.14），
 # 不在本 chart 范围；本 chart 部署的 scheduler extender / admission
 # webhook 已内置 PPU 后端（份额记账 + 官方可观测性指标族）。
+# 节点组件镜像与 digest 见 pkg/device/ppu/REGISTRY.md。
 # 监控（kube-prometheus-stack + ServiceMonitor）见 DEPLOY.md §A.9 与
 # examples/ppu/ppu-monitoring-servicemonitor.yaml。

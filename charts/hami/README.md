@@ -2,6 +2,24 @@
 
 The HAMi chart deploys the scheduler and chart-managed device plugins for Kubernetes.
 
+## HAMi PPU 发行版（v2.11.0-ppu.3）
+
+PPU 场景直接使用已发布 chart（默认镜像已指向 `registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.3`）：
+
+```bash
+helm registry login registry.pubdev.cloud -u <user> --password-stdin
+helm upgrade --install hami oci://registry.pubdev.cloud/ai-platform/hami-ppu \
+  --version 2.11.0-ppu.3 -n kube-system \
+  --set scheduler.nodeLockExpire=30s --wait --timeout 10m
+```
+
+- 镜像/Chart digest、节点三件套（plugin/exporter/manager runtime）部署与升级：
+  [pkg/device/ppu/REGISTRY.md](../../pkg/device/ppu/REGISTRY.md)
+- 完全离线环境（离线包 + `values-ppu.yaml` + 节点一键安装）：
+  [OFFLINE-INSTALL.md](OFFLINE-INSTALL.md)
+- PPU 全流程部署与排障：[pkg/device/ppu/DEPLOY.md](../../pkg/device/ppu/DEPLOY.md)、
+  [pkg/device/ppu/NODE-ADD.md](../../pkg/device/ppu/NODE-ADD.md)
+
 ## Documentation
 
 | Task | Guide |

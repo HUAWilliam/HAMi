@@ -661,7 +661,8 @@ chart 渲染：`charts/hami/tests/breaking_change_fields_test.yaml` 已补
 Linux 3（内核 5.10.134）；256 核 / 1.5TiB；**PPU-ZW810E × 16**
 （98304MiB/卡；驱动 2.1.1-rbd225061717；ppu-smi v1.22 / HGGC 13.0）；
 ack-ppu-device-plugin **v1.4.0**（`--enable-topology`）；HAMi 本 commit
-构建（hami-scheduler 镜像 `hami-scheduler:ppu-test`，源码含本修复）。
+构建（当时为验证构建；现统一使用正式发行镜像
+`registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.3`，源码含本修复）。
 节点无灵骏标签（`aliyun.accelerator/ppu_mem` 缺失 → `Devmem=0` 仅记账，
 不影响调度，符合 §4.4/§6.5）。
 
@@ -733,12 +734,12 @@ GI/CI 层 API）完整可用。逆向分析插件二进制确认失败 API 为
 - **Allocate**：返回整卡设备节点挂载（`/dev/alixpu_ppu<N>` +
   `/dev/alixpu` + `/dev/alixpu_ctl`）+ env
   `PPU_MIG_VISIBLE_DEVICES=<ppu>:<gi>:<ci>`；
-- **部署**：v2.11.0-ppu.2 起为 DS Pod 模式（`hami-ppu-device-plugin`
+- **部署**：v2.11.0-ppu.3 为 DS Pod 模式（`hami-ppu-device-plugin`
   镜像 + `examples/ppu/ppu-device-plugin-ds.yaml`，见 DEPLOY.md §2.4 /
-  NODE-ADD.md §C.3/C.14）；早期 810E 以 systemd 守护
+  NODE-ADD.md §C.3/C.14 与 REGISTRY.md）；早期 810E 以 systemd 守护
   （`ppu-mig-device-plugin.service`，仅历史参考）。旧版曾与
-  ack-ppu-device-plugin 并存（分管 MIG 与整卡）；v2.11.0-ppu.2 为
-  接管模式，已替代官方插件。
+  ack-ppu-device-plugin 并存（分管 MIG 与整卡）；自 v2.11.0-ppu.2 起为
+  接管模式，已替代官方插件，ppu.3 沿用。
 
 **实测**（810E，卡 0 MIG enabled，2×`28u.4g48gb`）：
 
