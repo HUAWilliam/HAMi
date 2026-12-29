@@ -37,10 +37,14 @@
 | PPU device plugin / exporter | `ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3` | `sha256:09bb1a0c805bb5a8332ea1e4c7728c1bb301912394b2d22fa6015982316d268f` | 本地 `docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.3`；离线包 `images/hami-ppu-device-plugin-v2.11.0-ppu.3.tar` | DS `ppu-mig-device-plugin-ds`（`plugin` 容器）+ DS `ppu-smi-exporter-ds`（`exporter` 容器复用同一镜像） |
 | MIG manager 运行时（仅 nsenter 启动器） | `ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3` | `sha256:9aabd5624bc50b92fa11daa40b7da5caac57e9d85f280d2e87913e93a8e552c4` | 本地 `docker.io/library/hami-ppu-manager-runtime:v2.11.0-ppu.3` | DS `ppu-mig-manager`，由 `pkg/device/ppu/scripts/ppu-mig-ds-deploy.sh` 部署 |
 | Qwen4 推理镜像（sglang/vllm） | `ai-platform/asllm-ppu:2.2.1-post.qwen4.devel-pytorch2.13.0-ubuntu24.04-sail2.2.0-cuda13.0-sglang0.5.22-vllm0.27.0-py312` | `sha256:c0539838149479c11ee1f90147b497570f8bf5bdd55586ce6ae309677ea0dcaa` | 本地别名 `docker.io/library/asllm:qwen4-devel`；OSS `asllm_2.2.1-post.qwen4.devel-...tar` | 业务推理 Pod/Deployment（`examples/ppu/qwen4-*.yaml`、`qwen3next-*.yaml`），非 HAMi chart/节点组件 |
-| HAMi PPU Helm Chart | `ai-platform/hami-ppu`（OCI tag `2.11.0-ppu.3`） | `sha256:882c02a265bb1625353d97fe15cf15e0dd5bf7976be51028b08b8ec35d65a2d4` | 由 `charts/hami` 重打包（`hami-ppu-2.11.0-ppu.3.tgz`） | Helm OCI 安装/升级，见 §3 |
+| HAMi PPU Helm Chart | `ai-platform/hami-ppu`（OCI tag `2.11.0-ppu.3`） | `sha256:c815b4673322484f5e1def1607f7ba754522f8876412a9a1f838a3db1e7974ab` | 由 `charts/hami` 重打包（`hami-ppu-2.11.0-ppu.3.tgz`） | Helm OCI 安装/升级，见 §3 |
 
 **关键点**：
 
+- v2.11.0-ppu.3 全部镜像改为**干净 Ubuntu 24.04 基础层 + 最新源码编译二进制**
+  的扁平多阶段构建，不再在旧 HAMi 镜像上 commit/叠加历史层；镜像解压体积：
+  主镜像 322.8MB（压缩 91.4MiB）、plugin 镜像 146.5MB（压缩 44.7MiB）、
+  manager 运行时 87.65MB，离线导入体积显著小于 ppu.2。
 - exporter **无独立镜像**：`ppu-smi-exporter-ds` 复用
   `hami-ppu-device-plugin` 镜像，通过 `hostPID`+`privileged`+`nsenter`
   在宿主 PID 1 命名空间执行 `/root/ppu-test/ppu-smi-exporter.py`；宿主
