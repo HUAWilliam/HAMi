@@ -1,18 +1,22 @@
 #!/bin/bash
-# PPU 节点级组件一键安装（Pod 形态，v2.11.0-ppu.2）
-# 用法：解包 ppu-node-components-v2.11.0-ppu.2.tgz 后，在 node/ 目录执行
+# PPU 节点级组件一键安装（Pod 形态，v2.11.0-ppu.3）
+# 用法：解包 ppu-node-components-v2.11.0-ppu.3.tgz 后，在 node/ 目录执行
 #       bash install.sh
 # 前置：containerd（ctr 可用）、kubectl 可用、PPU 驱动正常（ppu-smi -L）
 # 幂等：可重复执行；已 import 的镜像自动跳过（ctr 幂等）。
 set -e
 cd "$(dirname "$0")"
 
-VER=v2.11.0-ppu.2
+VER=v2.11.0-ppu.3
 IMG_TAR=images/hami-ppu-device-plugin-${VER}.tar
+MGR_TAR=images/hami-ppu-manager-runtime-${VER}.tar
 SCRIPT_DIR=/root/ppu-test
 
-echo "== 1/4 导入 plugin 镜像 =="
+echo "== 1/4 导入 plugin / manager 运行时镜像 =="
 ctr -n k8s.io images import "$IMG_TAR"
+if [ -f "$MGR_TAR" ]; then
+  ctr -n k8s.io images import "$MGR_TAR"
+fi
 
 echo "== 2/4 宿主侧脚本（DS nsenter 跑这些路径，勿改）=="
 install -d "$SCRIPT_DIR"

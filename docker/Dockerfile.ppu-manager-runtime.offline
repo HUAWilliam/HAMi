@@ -1,0 +1,15 @@
+# HAMi PPU MIG manager 运行时离线镜像（仅 nsenter 启动器，干净 Ubuntu 基础层）
+#
+# manager / planner / ctl 脚本在宿主 /root/ppu-test/ 运行，本镜像只需
+# 提供完整 util-linux nsenter 与 /bin/sh；不继承旧 hami-scheduler 镜像层。
+#
+# 构建：
+#   nerdctl -n k8s.io build -f docker/Dockerfile.ppu-manager-runtime.offline \
+#     --build-arg VERSION=<ver> \
+#     -t docker.io/library/hami-ppu-manager-runtime:<ver> .
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+ARG VERSION
+LABEL version="${VERSION}"
+LABEL org.opencontainers.image.description="HAMi PPU MIG manager runtime (nsenter launcher only, clean Ubuntu base)"
+CMD ["/bin/sh"]

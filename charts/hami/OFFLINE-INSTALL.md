@@ -1,4 +1,4 @@
-# HAMi 离线安装包（v2.11.0-ppu.2）
+# HAMi 离线安装包（v2.11.0-ppu.3）
 
 > 交付物：合并上游 `Project-HAMi:master` + PPU 后端改进（官方指标族
 > 份额记账、exporter v2、三件套容器化 DS 化）的全量制品。含 PPU
@@ -8,10 +8,10 @@
 
 | 文件 | 说明 |
 |---|---|
-| `hami_v2.11.0-ppu.2.image.tgz` | HAMi 主镜像 `docker.io/projecthami/hami:v2.11.0-ppu.2`（scheduler extender / webhook / 各硬件 device plugin / monitor），amd64 |
-| `hami-2.11.0.tgz` | 官方 helm chart 2.11.0（未修改，参数化安装） |
+| `hami_v2.11.0-ppu.3.image.tgz` | HAMi 主镜像 `docker.io/projecthami/hami:v2.11.0-ppu.3` 与 `registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.3`（scheduler extender / webhook / 各硬件 device plugin / monitor），amd64；干净 Ubuntu 24.04 基础层，不继承旧镜像层 |
+| `hami-ppu-2.11.0-ppu.3.tgz` | HAMi PPU chart（`name: hami-ppu`、`appVersion: 2.11.0-ppu.3`，默认镜像指向内网仓库，支持 `-f values-ppu.yaml` 离线覆盖） |
 | `values-ppu.yaml` | PPU 集群推荐值（imageTag 指离线镜像、关 nvidia DS） |
-| `ppu-node-components-v2.11.0-ppu.2.tgz` | **自研 PPU 节点级组件（Pod 形态）**：plugin 镜像 + DS manifests + 宿主侧脚本 + 一键 `install.sh`。**plugin/exporter 全部以 DS Pod 运行，不再使用 systemd 二进制安装** |
+| `ppu-node-components-v2.11.0-ppu.3.tgz` | **自研 PPU 节点级组件（Pod 形态）**：含干净的 plugin 镜像与 manager 运行时镜像 tar + DS manifests + 宿主侧脚本 + 一键 `install.sh`。**plugin/exporter 全部以 DS Pod 运行，不再使用 systemd 二进制安装** |
 | `OFFLINE-INSTALL.md` | 本文件 |
 
 **与官方镜像的差异**：不含 `libvgpu.so`（nvidia HAMi-Core，上限流/
@@ -21,16 +21,16 @@ monitor / 全部非 nvidia 硬件插件（含 PPU）不受影响；nvidia 卡场
 
 ## 内网镜像仓库交付（registry.pubdev.cloud）
 
-v2.11.0-ppu.2 内网仓库交付目标为 `registry.pubdev.cloud/ai-platform`
+v2.11.0-ppu.3 内网仓库交付目标为 `registry.pubdev.cloud/ai-platform`
 （Harbor 私有，拉取需凭证）；有 registry 的环境推荐直接按仓库拉取/部署
 （与离线包二选一，勿混用版本；`asllm-ppu` 大镜像首次推送耗时较长，
 拉取前按 digest 校验）：
 
 | 组件 | 仓库 tag | 部署方式 |
 |---|---|---|
-| HAMi 控制面 | `hami-ppu:v2.11.0-ppu.2` | Helm OCI：`oci://registry.pubdev.cloud/ai-platform/hami-ppu:2.11.0-ppu.2`（release `hami`，`kube-system`） |
-| PPU plugin / exporter | `hami-ppu-device-plugin:v2.11.0-ppu.2` | DS `ppu-mig-device-plugin-ds` + `ppu-smi-exporter-ds`（复用同镜像） |
-| MIG manager 运行时 | `hami-ppu-manager-runtime:v2.11.0-ppu.2` | DS `ppu-mig-manager`（`scripts/ppu-mig-ds-deploy.sh`） |
+| HAMi 控制面 | `hami-ppu:v2.11.0-ppu.3` | Helm OCI：`oci://registry.pubdev.cloud/ai-platform/hami-ppu --version 2.11.0-ppu.3`（release `hami`，`kube-system`） |
+| PPU plugin / exporter | `hami-ppu-device-plugin:v2.11.0-ppu.3` | DS `ppu-mig-device-plugin-ds` + `ppu-smi-exporter-ds`（复用同镜像） |
+| MIG manager 运行时 | `hami-ppu-manager-runtime:v2.11.0-ppu.3` | DS `ppu-mig-manager`（`scripts/ppu-mig-ds-deploy.sh`） |
 | Qwen4 推理镜像 | `asllm-ppu:2.2.1-post.qwen4.devel-pytorch2.13.0-ubuntu24.04-sail2.2.0-cuda13.0-sglang0.5.22-vllm0.27.0-py312` | `examples/ppu/qwen4-*.yaml` 业务 Pod |
 
 > Harbor 为私有仓库，拉取需凭证；完整 tag、digest、Helm OCI 安装命令、
@@ -52,15 +52,16 @@ v2.11.0-ppu.2 内网仓库交付目标为 `registry.pubdev.cloud/ai-platform`
 
 ```bash
 # 1) 导入主镜像（k8s.io namespace，kubelet 与 helm 均使用该存储）
-ctr -n k8s.io images import hami_v2.11.0-ppu.2.image.tgz
-ctr -n k8s.io images ls | grep projecthami/hami
-#   期望：docker.io/projecthami/hami  v2.11.0-ppu.2
+ctr -n k8s.io images import hami_v2.11.0-ppu.3.image.tgz
+ctr -n k8s.io images ls | grep -E 'projecthami/hami|ai-platform/hami-ppu'
+#   期望：docker.io/projecthami/hami  v2.11.0-ppu.3
+#         registry.pubdev.cloud/ai-platform/hami-ppu  v2.11.0-ppu.3
 
 # 2) 安装（两种方式二选一）
-helm install hami hami-2.11.0.tgz -n kube-system -f values-ppu.yaml
+helm install hami hami-ppu-2.11.0-ppu.3.tgz -n kube-system -f values-ppu.yaml
 # 或：
-helm install hami hami-2.11.0.tgz -n kube-system \
-  --set imageTag=v2.11.0-ppu.2 \
+helm install hami hami-ppu-2.11.0-ppu.3.tgz -n kube-system \
+  --set global.imageTag=v2.11.0-ppu.3 \
   --set devicePlugin.enabled=false
 
 # 3) 验收
@@ -78,7 +79,7 @@ kubectl get pods -n kube-system | grep hami
 
 ```bash
 # 0) 解包（每台 PPU 节点）
-mkdir -p /root/ppu-node && tar xzf ppu-node-components-v2.11.0-ppu.2.tgz -C /root/ppu-node
+mkdir -p /root/ppu-node && tar xzf ppu-node-components-v2.11.0-ppu.3.tgz -C /root/ppu-node
 cd /root/ppu-node/node
 
 # 1) 一键安装（推荐；分步见下）
@@ -86,8 +87,9 @@ bash install.sh
 
 # ---- 分步展开（等价于 install.sh）----
 
-# 1a) 导入 plugin 镜像
-ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.2.tar
+# 1a) 导入 plugin / manager 运行时镜像
+ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.3.tar
+ctr -n k8s.io images import images/hami-ppu-manager-runtime-v2.11.0-ppu.3.tar
 
 # 1b) 宿主侧脚本（DS nsenter 跑这些路径，勿改）
 install -d /root/ppu-test

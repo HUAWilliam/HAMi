@@ -10,8 +10,8 @@
 # 前置：
 #   - /root/ppu-test/ 已有 ppu-mig-manager.py / ppu-mig-planner.py /
 #     ppu-mig-ctl.sh
-#   - 节点本地已有 DaemonSet 镜像（docker.io/library/hami-scheduler:
-#     ppu-test，IfNotPresent）。多节点分发见 ds.yaml 注释。
+#   - 节点本地已有 DaemonSet 镜像（docker.io/library/hami-ppu-manager-runtime:
+#     v2.11.0-ppu.3，IfNotPresent）。多节点分发见 ds.yaml 注释。
 #   - 节点要跑 manager 的宿主目录就绪（DaemonSet 覆盖所有节点）
 #
 # 单节点注意：manager 双跑冲突（systemd + DaemonSet 同时 reconcile）。

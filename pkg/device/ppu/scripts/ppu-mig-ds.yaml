@@ -87,15 +87,15 @@ spec:
         # 容器仅作启动器：nsenter 宿主执行 manager（宿主 python3/
         # kubectl/ppu-smi/systemctl/fuser 原样可用，代码零改动）。
         # 镜像要求：任意带完整 nsenter（util-linux）的镜像。
-        # 810E 实测用本地 hami-scheduler 镜像（ubuntu:22.04 base，
-        # util-linux 完整版）；docker.io/aliyun library 仓库不可达
-        # （pull access denied），用 IfNotPresent 走节点本地镜像。
-        # 多节点分发：master 导出后逐台导入：
-        #   ctr -n k8s.io images export hami-scheduler.tar \
-        #     docker.io/library/hami-scheduler:ppu-test
-        #   scp hami-scheduler.tar <worker>: && \
-        #   ctr -n k8s.io images import hami-scheduler.tar
-        image: docker.io/library/hami-scheduler:ppu-test
+        # v2.11.0-ppu.3 起使用干净 Ubuntu 24.04 构建的独立运行时镜像
+        # （仅 nsenter + /bin/sh，不再继承旧 hami-scheduler 镜像层）。
+        # 多节点分发：master 导出后逐台导入（或直接导入离线包 images/
+        # 下的 hami-ppu-manager-runtime-v2.11.0-ppu.3.tar）：
+        #   ctr -n k8s.io images export hami-ppu-manager-runtime.tar \
+        #     docker.io/library/hami-ppu-manager-runtime:v2.11.0-ppu.3
+        #   scp hami-ppu-manager-runtime.tar <worker>: && \
+        #   ctr -n k8s.io images import hami-ppu-manager-runtime.tar
+        image: docker.io/library/hami-ppu-manager-runtime:v2.11.0-ppu.3
         imagePullPolicy: IfNotPresent
         command: ["/bin/sh", "-c"]
         args:

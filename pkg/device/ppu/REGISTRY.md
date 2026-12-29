@@ -1,4 +1,4 @@
-# PPU 镜像仓库交付与部署映射（v2.11.0-ppu.2）
+# PPU 镜像仓库交付与部署映射（v2.11.0-ppu.3）
 
 > 适用范围：内网镜像仓库 `registry.pubdev.cloud/ai-platform`。本文固化
 > PPU 发行版各镜像/chart 的仓库 tag、digest、来源本地名与 K8s 部署对象；
@@ -25,19 +25,19 @@
   810E DNS 解析公网入口 `14.18.99.238`；若节点默认解析到不可达内网
   入口 `172.16.4.16`（node2 曾出现），需在节点 `/etc/hosts` 写入实际
   可达入口（或使用内网可达的 registry 入口）。
-- 版本号约定：镜像/Chart appVersion 统一为 `v2.11.0-ppu.2`，Chart
-  version 为不带 `v` 的 `2.11.0-ppu.2`；`asllm-ppu` 推理镜像使用完整
+- 版本号约定：镜像/Chart appVersion 统一为 `v2.11.0-ppu.3`，Chart
+  version 为不带 `v` 的 `2.11.0-ppu.3`；`asllm-ppu` 推理镜像使用完整
   版本链 tag（见下表）。
 
 ## 2. Tag 总表
 
 | 组件 | 仓库 tag（`registry.pubdev.cloud/` 后路径） | digest | 来源本地名 / 离线包 | 部署对象与方式 |
 |---|---|---|---|---|
-| HAMi 控制面（scheduler extender + admission webhook） | `ai-platform/hami-ppu:v2.11.0-ppu.2` | `sha256:6b6edb07eecb414cc0b106ab6649cea1a8f2a212e8d8de2933477ba8a9ac38fa` | 本地 `docker.io/projecthami/hami:v2.11.0-ppu.2`；离线包 `hami_v2.11.0-ppu.2.image.tgz` | Helm Release `hami`（`kube-system`），部署 chart `oci://registry.pubdev.cloud/ai-platform/hami-ppu:2.11.0-ppu.2` |
-| PPU device plugin / exporter | `ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.2` | `sha256:728ced80543049379bd54823f17d8f44d0a315d8b03956b2d23201b185394a7b` | 本地 `docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.2`；离线包 `images/hami-ppu-device-plugin-v2.11.0-ppu.2.tar` | DS `ppu-mig-device-plugin-ds`（`plugin` 容器）+ DS `ppu-smi-exporter-ds`（`exporter` 容器复用同一镜像） |
-| MIG manager 运行时（仅 nsenter 启动器） | `ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.2` | `sha256:07989b62406d94f7ba1619aeb83f3e64901ca526e5779e7b0aa911eac18bec9c` | 本地 `docker.io/library/hami-scheduler:ppu-test` | DS `ppu-mig-manager`，由 `pkg/device/ppu/scripts/ppu-mig-ds-deploy.sh` 部署 |
+| HAMi 控制面（scheduler extender + admission webhook） | `ai-platform/hami-ppu:v2.11.0-ppu.3` | `sha256:10ce56d13238db5b5073c0b4e8f1aaebd25be33fe4dc2376e26a83ce7a5b41c6` | 本地 `docker.io/projecthami/hami:v2.11.0-ppu.3`；离线包 `hami_v2.11.0-ppu.3.image.tgz` | Helm Release `hami`（`kube-system`），部署 chart `oci://registry.pubdev.cloud/ai-platform/hami-ppu:2.11.0-ppu.3` |
+| PPU device plugin / exporter | `ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3` | `sha256:09bb1a0c805bb5a8332ea1e4c7728c1bb301912394b2d22fa6015982316d268f` | 本地 `docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.3`；离线包 `images/hami-ppu-device-plugin-v2.11.0-ppu.3.tar` | DS `ppu-mig-device-plugin-ds`（`plugin` 容器）+ DS `ppu-smi-exporter-ds`（`exporter` 容器复用同一镜像） |
+| MIG manager 运行时（仅 nsenter 启动器） | `ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3` | `sha256:9aabd5624bc50b92fa11daa40b7da5caac57e9d85f280d2e87913e93a8e552c4` | 本地 `docker.io/library/hami-ppu-manager-runtime:v2.11.0-ppu.3` | DS `ppu-mig-manager`，由 `pkg/device/ppu/scripts/ppu-mig-ds-deploy.sh` 部署 |
 | Qwen4 推理镜像（sglang/vllm） | `ai-platform/asllm-ppu:2.2.1-post.qwen4.devel-pytorch2.13.0-ubuntu24.04-sail2.2.0-cuda13.0-sglang0.5.22-vllm0.27.0-py312` | `sha256:c0539838149479c11ee1f90147b497570f8bf5bdd55586ce6ae309677ea0dcaa` | 本地别名 `docker.io/library/asllm:qwen4-devel`；OSS `asllm_2.2.1-post.qwen4.devel-...tar` | 业务推理 Pod/Deployment（`examples/ppu/qwen4-*.yaml`、`qwen3next-*.yaml`），非 HAMi chart/节点组件 |
-| HAMi PPU Helm Chart | `ai-platform/hami-ppu`（OCI tag `2.11.0-ppu.2`） | `sha256:882c02a265bb1625353d97fe15cf15e0dd5bf7976be51028b08b8ec35d65a2d4` | 由 `charts/hami` 重打包（`hami-ppu-2.11.0-ppu.2.tgz`） | Helm OCI 安装/升级，见 §3 |
+| HAMi PPU Helm Chart | `ai-platform/hami-ppu`（OCI tag `2.11.0-ppu.3`） | `sha256:882c02a265bb1625353d97fe15cf15e0dd5bf7976be51028b08b8ec35d65a2d4` | 由 `charts/hami` 重打包（`hami-ppu-2.11.0-ppu.3.tgz`） | Helm OCI 安装/升级，见 §3 |
 
 **关键点**：
 
@@ -53,17 +53,17 @@
 
 ## 3. 控制面部署（Helm OCI）
 
-推送的 `hami-ppu:2.11.0-ppu.2` 由仓库 `charts/hami` 重打包而来，固化默认值：
+推送的 `hami-ppu:2.11.0-ppu.3` 由仓库 `charts/hami` 重打包而来，固化默认值：
 
-- `Chart.yaml`：`name: hami-ppu`、`version: 2.11.0-ppu.2`、
-  `appVersion: 2.11.0-ppu.2`；
+- `Chart.yaml`：`name: hami-ppu`、`version: 2.11.0-ppu.3`、
+  `appVersion: 2.11.0-ppu.3`；
 - `values.yaml`：
   - `nameOverride: hami`（保持资源名 `hami-scheduler`/`hami-webhook` 与
     `app.kubernetes.io/name: hami` 标签，ServiceMonitor 选择器不变）；
   - `devicePlugin.enabled: false`（PPU 设备上报由独立
     `hami-ppu-device-plugin` DS 承担）；
   - `scheduler.extender.image`：
-    `registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.2`；
+    `registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.3`；
   - `scheduler.kubeScheduler.image`：
     `registry.aliyuncs.com/google_containers/kube-scheduler:v1.28.15`；
   - `scheduler.patch.imageNew`：
@@ -76,22 +76,22 @@ helm registry login registry.pubdev.cloud -u <user> --password-stdin
 # 2) 安装/升级（release 名固定 hami，保持与存量资源及监控标签一致）
 helm upgrade --install hami \
   oci://registry.pubdev.cloud/ai-platform/hami-ppu \
-  --version 2.11.0-ppu.2 -n kube-system --wait
+  --version 2.11.0-ppu.3 -n kube-system --wait
 
 # 3) 如节点不能直接拉私有仓库，加 imagePullSecrets
 helm upgrade --install hami \
   oci://registry.pubdev.cloud/ai-platform/hami-ppu \
-  --version 2.11.0-ppu.2 -n kube-system --wait \
+  --version 2.11.0-ppu.3 -n kube-system --wait \
   --set global.imagePullSecrets[0]=regcred
 
 # 4) 验收
 helm get manifest hami -n kube-system | grep -E 'image:'
-# 期望含 hami-ppu:v2.11.0-ppu.2、kube-scheduler:v1.28.15、kube-webhook-certgen:v1.6.9
+# 期望含 hami-ppu:v2.11.0-ppu.3、kube-scheduler:v1.28.15、kube-webhook-certgen:v1.6.9
 kubectl -n kube-system get pods | grep -E 'hami-(scheduler|webhook)'
 # 期望 hami-scheduler-* 2/2 Running、hami-webhook-* 1/1 Running
 ```
 
-> 完全离线环境仍可使用离线包 `hami-2.11.0.tgz` + `values-ppu.yaml`
+> 完全离线环境仍可使用离线包 `hami-ppu-2.11.0-ppu.3.tgz` + `values-ppu.yaml`
 > （流程见 `charts/hami/OFFLINE-INSTALL.md`）；两种方式不要混用不同版本。
 
 ## 4. 节点级三件套部署（PPU 节点）
@@ -110,20 +110,20 @@ kubectl -n kube-system get pods | grep -E 'hami-(scheduler|webhook)'
 ```bash
 # 方式 A：从 registry 拉取后映射到清单本地名
 ctr -n k8s.io images pull --user <user>:<password> \
-  registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.2
+  registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3
 ctr -n k8s.io images tag \
-  registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.2 \
-  docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.2
+  registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3 \
+  docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.3
 
 # manager 运行时（仅启动器）
 ctr -n k8s.io images pull --user <user>:<password> \
-  registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.2
+  registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3
 ctr -n k8s.io images tag \
-  registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.2 \
-  docker.io/library/hami-scheduler:ppu-test
+  registry.pubdev.cloud/ai-platform/hami-ppu-manager-runtime:v2.11.0-ppu.3 \
+  docker.io/library/hami-ppu-manager-runtime:v2.11.0-ppu.3
 
 # 方式 B：离线包/导出 tar
-# ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.2.tar
+# ctr -n k8s.io images import images/hami-ppu-device-plugin-v2.11.0-ppu.3.tar
 # ctr -n k8s.io images import <manager-runtime.tar>
 ```
 
@@ -154,7 +154,7 @@ kubectl -n kube-system rollout restart ds/ppu-mig-manager
 ```
 
 > 若希望 DS 清单直接引用 registry 完整名，可用
-> `kubectl -n kube-system set image ds/ppu-mig-device-plugin-ds plugin=registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.2`
+> `kubectl -n kube-system set image ds/ppu-mig-device-plugin-ds plugin=registry.pubdev.cloud/ai-platform/hami-ppu-device-plugin:v2.11.0-ppu.3`
 > （`ppu-smi-exporter-ds` 容器名 `exporter`、`ppu-mig-manager` 容器名
 > `manager` 同理）；使用私有仓库时同时补 `imagePullSecrets`。
 
@@ -190,14 +190,14 @@ kubectl apply -f examples/ppu/qwen4-35b-a3b-int8-mig-pod.yaml
 # 推送节点级/控制面镜像（ctr；--platform 固定 amd64）
 ctr -n k8s.io images push --user <user>:<password> --platform linux/amd64 \
   --max-concurrent-uploaded-layers 8 \
-  registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.2 \
-  docker.io/projecthami/hami:v2.11.0-ppu.2
+  registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.3 \
+  docker.io/projecthami/hami:v2.11.0-ppu.3
 
 # 推送 Helm chart（OCI artifact）
-helm push hami-ppu-2.11.0-ppu.2.tgz oci://registry.pubdev.cloud/ai-platform
+helm push hami-ppu-2.11.0-ppu.3.tgz oci://registry.pubdev.cloud/ai-platform
 
 # 查询/校验（需凭证；私有仓库未带凭证返回 401）
-helm show chart oci://registry.pubdev.cloud/ai-platform/hami-ppu --version 2.11.0-ppu.2
+helm show chart oci://registry.pubdev.cloud/ai-platform/hami-ppu --version 2.11.0-ppu.3
 ```
 
 已完成推送并校验的 digest 见 §2 总表；如重新推送，需同步更新本表与
