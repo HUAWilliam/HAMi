@@ -5,11 +5,14 @@
 #   构建环境；scheduler/webhook/monitor/全部 13 种非 nvidia 硬件插件
 #   不受影响，PPU 场景零影响）；
 # - 多阶段构建的 go build stage 也在宿主机完成（离线机器有 go 工具链
-#   + goproxy.cn），本 Dockerfile 只做布局层：官方 /k8s-vgpu/bin 路径
-#   + PATH，chart 的裸命令（scheduler/nvidia-device-plugin/...）与
-#   /k8s-vgpu/bin/vgpu-init.sh 硬编码路径全部兼容；
-# - base 用本地已有的最小 Ubuntu 载体镜像（BUILD_ARG 可换任意带
-#   /bin/bash 的 base）。
+#   + goproxy.cn），本 Dockerfile 只做布局层：干净的 Ubuntu 24.04 基础层
+#   + 最新源码编译出的二进制，不继承任何旧 HAMi 镜像层，避免离线导入时
+#   携带废弃的历史镜像层；
+# - 保留官方 /k8s-vgpu/bin 路径 + PATH，chart 的裸命令
+#   （scheduler/nvidia-device-plugin/...）与 /k8s-vgpu/bin/vgpu-init.sh
+#   硬编码路径全部兼容；
+# - 基础镜像需带 /bin/bash（默认 ubuntu:24.04，可离线预加载后用
+#   --build-arg BASE_IMAGE=<本地镜像> 指定）。
 #
 # 构建前置（离线机）：
 #   1. make all VERSION=<ver> REVISION=<git-short>   # 产出 bin/
@@ -17,16 +20,27 @@
 #
 # 构建：
 #   nerdctl -n k8s.io build -f docker/Dockerfile.offline \
-#     --build-arg BASE_IMAGE=<本地ubuntu载体> \
+#     --build-arg BASE_IMAGE=ubuntu:24.04 \
 #     --build-arg VERSION=<ver> \
 #     -t hami:<ver> .
 #
 # nvidia device plugin 使用方注意：本镜像无 libvgpu.so，部署时必须
 # --set devices.nvidia.enabled=false（vgpu-init.sh 会写空 preload）。
-ARG BASE_IMAGE=hami-scheduler:ppu-test
+ARG BASE_IMAGE=ubuntu:24.04
 FROM ${BASE_IMAGE}
 ARG VERSION
 ARG DEST_DIR=/usr/local/vgpu/
+RUN set -eux; \
+    for f in /etc/apt/sources.list.d/*.sources; do \
+        [ -f "$f" ] || continue; \
+        sed -i \
+            -e 's|http://archive.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g' \
+            -e 's|http://security.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu/|g' \
+            "$f"; \
+    done; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
 COPY bin/scheduler bin/vGPUmonitor bin/remoteGPUmonitor bin/nvidia-device-plugin /k8s-vgpu/bin/
 COPY docker/entrypoint.sh docker/vgpu-init.sh /k8s-vgpu/bin/
 RUN chmod +x /k8s-vgpu/bin/*

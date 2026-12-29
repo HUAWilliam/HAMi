@@ -1,10 +1,21 @@
-# HAMi 离线包推荐值（PPU 异构集群，v2.11.0-ppu.2）
-# 用法：helm install hami hami-2.11.0.tgz -n kube-system -f values-ppu.yaml
+# HAMi PPU 发行版推荐值（v2.11.0-ppu.3）
+# 用法：helm install hami oci://registry.pubdev.cloud/ai-platform/hami-ppu --version 2.11.0-ppu.3 -n kube-system
 #
-# 镜像 hami_v2.11.0-ppu.2.image.tgz 已按 chart upstream 默认完整名导出
-# （docker.io/projecthami/hami:v2.11.0-ppu.2），ctr import 后无需 retag。
+# 打包后的 hami-ppu chart 默认已指向：
+#   scheduler/webhook 镜像：registry.pubdev.cloud/ai-platform/hami-ppu:v2.11.0-ppu.3
+#   kube-scheduler/certgen：registry.aliyuncs.com/google_containers/*
+#   devicePlugin.enabled=false（PPU 设备上报由独立 hami-ppu-device-plugin DaemonSet 承担）
+# 本文件保留显式覆盖项，便于离线/自定义仓库安装。
 
-imageTag: "v2.11.0-ppu.2"
+global:
+  imageTag: "v2.11.0-ppu.3"
+
+scheduler:
+  extender:
+    image:
+      registry: "registry.pubdev.cloud/ai-platform"
+      repository: "hami-ppu"
+      tag: "v2.11.0-ppu.3"
 
 devicePlugin:
   # -- 本离线镜像不含 libvgpu.so（nvidia HAMi-Core，需 cuda-devel 构建

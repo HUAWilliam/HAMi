@@ -1,10 +1,10 @@
-# PPU plugin 容器化部署样例（镜像 hami-ppu-device-plugin:v2.11.0-ppu.2）
+# PPU plugin 容器化部署样例（镜像 hami-ppu-device-plugin:v2.11.0-ppu.3）
 #
 # 用途：hami-ppu-device-plugin 从 systemd 二进制切换为 DS Pod，
 #       多节点分发/升级 = kubectl rollout restart ds（秒级滚动，
 #       已跑 pod 无损）。切换 SOP 与实测坑见 NODE-ADD.md §C.14。
 # 前置：
-#   1. 镜像 hami-ppu-device-plugin:v2.11.0-ppu.2 已导入节点
+#   1. 镜像 hami-ppu-device-plugin:v2.11.0-ppu.3 已导入节点
 #      （无 registry 环境：ctr -n k8s.io images import images/hami-ppu-device-plugin-<VER>.tar）；
 #   2. 节点存在 /etc/kubernetes/ppu-node.conf（C.0 受限 kubeconfig，
 #      可从已有节点 rsync）；
@@ -42,7 +42,7 @@ spec:
       - operator: Exists
       containers:
       - name: plugin
-        image: docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.2
+        image: docker.io/library/hami-ppu-device-plugin:v2.11.0-ppu.3
         imagePullPolicy: IfNotPresent
         command: ["/usr/local/bin/hami-ppu-device-plugin"]
         args:
