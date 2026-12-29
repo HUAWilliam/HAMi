@@ -19,10 +19,12 @@ package mthreads
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -623,13 +625,13 @@ func Test_GenerateResourceRequests(t *testing.T) {
 			},
 		},
 		{
-			name: "cores 50 accepted",
+			name: "cores 16 accepted",
 			args: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
 						"mthreads.com/vgpu":        resource.MustParse("1"),
 						"mthreads.com/sgpu-memory": resource.MustParse("1000"),
-						"mthreads.com/sgpu-core":   resource.MustParse("50"),
+						"mthreads.com/sgpu-core":   resource.MustParse("16"),
 					},
 				},
 			},
@@ -638,11 +640,24 @@ func Test_GenerateResourceRequests(t *testing.T) {
 				Type:             MthreadsGPUDevice,
 				Memreq:           int64(512000),
 				MemPercentagereq: int64(0),
-				Coresreq:         int64(50),
+				Coresreq:         int64(16),
 			},
 		},
 		{
-			name: "cores 100 accepted",
+			name: "cores 17 rejected",
+			args: &corev1.Container{
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"mthreads.com/vgpu":        resource.MustParse("1"),
+						"mthreads.com/sgpu-memory": resource.MustParse("1000"),
+						"mthreads.com/sgpu-core":   resource.MustParse("17"),
+					},
+				},
+			},
+			want: device.ContainerDeviceRequest{},
+		},
+		{
+			name: "cores 100 rejected",
 			args: &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
@@ -652,13 +667,7 @@ func Test_GenerateResourceRequests(t *testing.T) {
 					},
 				},
 			},
-			want: device.ContainerDeviceRequest{
-				Nums:             int64(1),
-				Type:             MthreadsGPUDevice,
-				Memreq:           int64(512000),
-				MemPercentagereq: int64(0),
-				Coresreq:         int64(100),
-			},
+			want: device.ContainerDeviceRequest{},
 		},
 		{
 			name: "cores 0 accepted",
@@ -1172,6 +1181,34 @@ func TestDevices_Fit(t *testing.T) {
 			wantReason: "1/1 ExclusiveDeviceAllocateConflict",
 		},
 		{
+			name: "fit fail: exclusive core request on 16-core card",
+			devices: []*device.DeviceUsage{{
+				ID:        "dev-0",
+				Index:     0,
+				Used:      1,
+				Count:     100,
+				Usedmem:   4096,
+				Totalmem:  49152,
+				Totalcore: coresPerMthreadsGPU,
+				Usedcores: 0,
+				Numa:      0,
+				Type:      MthreadsGPUDevice,
+				Health:    true,
+			}},
+			request: device.ContainerDeviceRequest{
+				Nums:             1,
+				Memreq:           4096,
+				MemPercentagereq: 0,
+				Coresreq:         coresPerMthreadsGPU,
+				Type:             MthreadsGPUDevice,
+			},
+			annos:      map[string]string{},
+			wantFit:    false,
+			wantLen:    0,
+			wantDevIDs: []string{},
+			wantReason: "1/1 ExclusiveDeviceAllocateConflict",
+		},
+		{
 			name: "fit fail:  CardComputeUnitsExhausted",
 			devices: []*device.DeviceUsage{{
 				ID:        "dev-0",
@@ -1545,6 +1582,73 @@ func TestFit_CoresValidation(t *testing.T) {
 	})
 }
 
+// The first container picks a card for the whole pod, the later ones join it.
+func TestFit_WholePodOnOneCard(t *testing.T) {
+	dev := InitMthreadsDevice(MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	})
+	ctr := func(cards, mem, cores string) corev1.Container {
+		return corev1.Container{Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"mthreads.com/vgpu":        resource.MustParse(cards),
+			"mthreads.com/sgpu-memory": resource.MustParse(mem),
+			"mthreads.com/sgpu-core":   resource.MustParse(cores),
+		}}}
+	}
+	always := corev1.ContainerRestartPolicyAlways
+	sidecar := ctr("1", "8", "8")
+	sidecar.RestartPolicy = &always
+	noGPU := corev1.Container{Name: "no-gpu"}
+
+	tests := []struct {
+		name       string
+		init, ctrs []corev1.Container
+		used       device.DeviceUsage // of card 1, card 0 is idle
+		mutex      bool
+		held       bool // an earlier container holds card 1
+		want       string
+	}{
+		{name: "both containers fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), noGPU, ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-1"},
+		{name: "cores of the pod do not fit card 1", ctrs: []corev1.Container{ctr("1", "8", "8"), ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-0"},
+		{name: "memory of the pod does not fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 1, Usedcores: 4, Usedmem: 10240}, want: "card-0"},
+		{name: "init container gives its cores back", init: []corev1.Container{ctr("1", "8", "8")}, ctrs: []corev1.Container{ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-1"},
+		{name: "sidecar keeps its cores", init: []corev1.Container{sidecar}, ctrs: []corev1.Container{ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-0"},
+		{name: "slots of the pod do not fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 9}, want: "card-0"},
+		{name: "slots of the pod just fit card 1", ctrs: []corev1.Container{ctr("1", "8", "4"), ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 8}, want: "card-1"},
+		{name: "init container gives its slot back", init: []corev1.Container{ctr("1", "8", "4")}, ctrs: []corev1.Container{ctr("1", "8", "4")}, used: device.DeviceUsage{Used: 9}, want: "card-1"},
+		{name: "a later container needs card 1 alone", ctrs: []corev1.Container{ctr("1", "8", "0"), ctr("1", "8", "16")}, used: device.DeviceUsage{Used: 1}, want: "card-0"},
+		{name: "a two card container is not summed up", ctrs: []corev1.Container{ctr("1", "8", "8"), ctr("2", "16", "16")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, want: "card-1"},
+		{name: "mutex joins the card of the pod", ctrs: []corev1.Container{ctr("1", "8", "8"), ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, mutex: true, held: true, want: "card-1"},
+		{name: "mutex avoids the card of another pod", ctrs: []corev1.Container{ctr("1", "8", "8")}, used: device.DeviceUsage{Used: 1, Usedcores: 8, Usedmem: 4096}, mutex: true, want: "card-0"},
+		{name: "no cores joins the pod's full card", ctrs: []corev1.Container{ctr("1", "8", "0")}, used: device.DeviceUsage{Used: 1, Usedcores: 16, Usedmem: 4096}, held: true, want: "card-1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: tt.init, Containers: tt.ctrs}}
+			if tt.mutex {
+				pod.Annotations = map[string]string{util.GPUSchedulerPolicyAnnotationKey: "mutex"}
+			}
+			idle, used := device.DeviceUsage{}, tt.used
+			cards := []*device.DeviceUsage{&idle, &used}
+			for i, card := range cards {
+				card.ID, card.Index, card.Count, card.Health = fmt.Sprintf("card-%d", i), uint(i), 10, true
+				card.Totalmem, card.Totalcore, card.Type = 16384, 16, MthreadsGPUDevice
+			}
+			allocated := &device.PodDevices{}
+			if tt.held {
+				(*allocated)[MthreadsGPUDevice] = device.PodSingleDevice{{{UUID: "card-1", Type: MthreadsGPUDevice}}}
+			}
+			first := slices.Concat(tt.init, tt.ctrs)[0]
+			req, err := dev.GenerateResourceRequests(&first)
+			assert.NilError(t, err)
+			ok, got, reason := dev.Fit(cards, req, pod, &device.NodeInfo{}, allocated)
+			assert.Assert(t, ok, reason)
+			assert.Equal(t, got[MthreadsGPUDevice][0].UUID, tt.want)
+		})
+	}
+}
+
 // TestGenerateResourceRequests_MultiCardCoresDivision covers the case from
 // issue #2987: MutateAdmission rewrites the core limit to count*16 when more
 // than one device is requested, and GenerateResourceRequests has to divide it
@@ -1673,6 +1777,41 @@ func TestGenerateResourceRequests_MultiCardCoresAreAlwaysATotal(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Equal(t, result.Nums, int64(2))
 	assert.Equal(t, result.Coresreq, int64(16))
+}
+
+// TestGenerateResourceRequests_CoresAboveACard makes sure a single card request
+// for more cores than a card has is rejected. Fit compares the request against
+// the card's 16 cores, so such a pod would otherwise stay Pending on every node.
+func TestGenerateResourceRequests_CoresAboveACard(t *testing.T) {
+	config := MthreadsConfig{
+		ResourceCountName:  "mthreads.com/vgpu",
+		ResourceMemoryName: "mthreads.com/sgpu-memory",
+		ResourceCoreName:   "mthreads.com/sgpu-core",
+	}
+	InitMthreadsDevice(config)
+	dev := MthreadsDevices{}
+
+	for cores, wantErr := range map[int64]bool{8: false, 16: false, 17: true, 50: true, 100: true} {
+		ctr := &corev1.Container{
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					"mthreads.com/vgpu":        resource.MustParse("1"),
+					"mthreads.com/sgpu-memory": resource.MustParse("8"),
+					"mthreads.com/sgpu-core":   resource.MustParse(fmt.Sprint(cores)),
+				},
+			},
+		}
+		mutated, err := dev.MutateAdmission(ctr, &corev1.Pod{})
+		assert.NilError(t, err)
+		assert.Assert(t, mutated)
+		result, err := dev.GenerateResourceRequests(ctr)
+		if wantErr {
+			assert.ErrorContains(t, err, "exceeds the per card limit of 16", "cores %d", cores)
+			continue
+		}
+		assert.NilError(t, err, "cores %d", cores)
+		assert.Equal(t, result.Coresreq, cores)
+	}
 }
 
 func TestBuildLegalMemorySlices(t *testing.T) {

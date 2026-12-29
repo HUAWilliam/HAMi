@@ -75,6 +75,9 @@ type RuntimeInfo struct {
 
 var enableAscend bool
 
+// Enabled reports whether Ascend device initialization is enabled.
+func Enabled() bool { return enableAscend }
+
 func (dev *Devices) trimMemory(m int64) (int64, string) {
 	for i := range dev.config.Templates {
 		if m <= dev.config.Templates[i].Memory {
@@ -140,10 +143,10 @@ func (dev *Devices) CommonWord() string {
 
 func (dev *Devices) containerRequestsAnyAscendResource(ctr *corev1.Container) bool {
 	for _, name := range dev.allAscendResourceNames {
-		if _, ok := ctr.Resources.Limits[name]; ok {
+		if q, ok := ctr.Resources.Limits[name]; ok && !q.IsZero() {
 			return true
 		}
-		if _, ok := ctr.Resources.Requests[name]; ok {
+		if q, ok := ctr.Resources.Requests[name]; ok && !q.IsZero() {
 			return true
 		}
 	}
@@ -169,9 +172,13 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 	if !ok && isENPU {
 		count, ok = ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceName)]
 	}
-	if !ok {
+	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
+	// it too. Leave the container and pod as they are: no runtime class, memory,
+	// vNPU mode or template check, since the pod may land on a node without the
+	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
+	if !ok || count.IsZero() && !isENPU {
 		if dev.containerRequestsAnyAscendResource(ctr) {
-			return false, nil
+			return ok, nil
 		}
 		// The container-level JSON is decoded once and cached.
 		podMode, _ := util.ParsePodOverwriteEnv(p.Annotations[util.OverwriteEnvAnnotationKey])
@@ -193,15 +200,7 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 				Value: "",
 			})
 		}
-		return false, nil
-	}
-
-	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
-	// it too. Leave the container and pod as they are: no runtime class, memory,
-	// vNPU mode or template check, since the pod may land on a node without the
-	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
-	if count.IsZero() && !isENPU {
-		return true, nil
+		return ok, nil
 	}
 
 	reqNum := count.Value()
@@ -258,19 +257,26 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 
 	trimMem := dev.config.MemoryAllocatable
 	memory, ok := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceMemoryName)]
-	if !ok && isENPU {
+	if !ok {
 		memory, ok = ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceMemoryName)]
 	}
 	if ok {
+		if memory.Sign() < 0 {
+			return false, fmt.Errorf("%s %s is negative", dev.config.ResourceMemoryName, memory.String())
+		}
+		memVal, exact := exactInt64Quantity(memory)
+		if !exact {
+			return false, fmt.Errorf("%s %s is not a plain integer", dev.config.ResourceMemoryName, memory.String())
+		}
 		// An unspecified mode is resolved per candidate node in Fit. Preserve the
 		// exact request here because admission does not know whether the selected
 		// node uses templates or a soft-slice backend.
 		if isSoftSlice || vnpuMode == "" {
-			trimMem = memory.Value()
+			trimMem = memVal
 		} else {
-			trimMem, _ = dev.trimMemory(memory.Value())
+			trimMem, _ = dev.trimMemory(memVal)
 			if trimMem <= 0 {
-				return false, fmt.Errorf("%s %d is invalid", dev.config.ResourceMemoryName, memory.Value())
+				return false, fmt.Errorf("%s %d is invalid", dev.config.ResourceMemoryName, memVal)
 			}
 		}
 	}
@@ -332,6 +338,12 @@ func (dev *Devices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) 
 	return nodeDevices, nil
 }
 
+// RuntimeInfoAnnotation is the pod annotation the Ascend device plugin builds
+// the vNPU from: the template, memory and cores the scheduler chose per card.
+func (dev *Devices) RuntimeInfoAnnotation() string {
+	return fmt.Sprintf("huawei.com/%s", dev.CommonWord())
+}
+
 func (dev *Devices) PatchAnnotations(pod *corev1.Pod, annoInput *map[string]string, pd device.PodDevices) map[string]string {
 	commonWord := dev.CommonWord()
 	devList, ok := pd[commonWord]
@@ -347,7 +359,7 @@ func (dev *Devices) PatchAnnotations(pod *corev1.Pod, annoInput *map[string]stri
 		}
 		klog.V(4).Infof("Patching pod %s with vnpu mode: %s", pod.Name, vnpuMode)
 
-		allocateStr := fmt.Sprintf("huawei.com/%s", dev.CommonWord())
+		allocateStr := dev.RuntimeInfoAnnotation()
 		var rtInfo []RuntimeInfo
 		for _, dp := range devList {
 			for _, val := range dp {
@@ -417,6 +429,17 @@ func (dev *Devices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
 	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, fingerprint)
 }
 
+func exactInt64Quantity(q resource.Quantity) (int64, bool) {
+	if n, ok := q.AsInt64(); ok {
+		return n, true
+	}
+	n := q.Value()
+	if q.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) != 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
 	ascendResourceCount := corev1.ResourceName(dev.config.ResourceName)
 	ascendResourceMem := corev1.ResourceName(dev.config.ResourceMemoryName)
@@ -450,26 +473,28 @@ func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.Cont
 					klog.ErrorS(nil, "ascend device memory request is negative", "container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
 					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is negative", mem.String())}
 				}
-				memnums, ok := mem.AsInt64()
-				if ok {
-					// Ascend memory is in MB, so a value as large as a byte quantity such as 16Gi is a wrong-unit mistake.
-					if memnums > math.MaxInt32 {
-						klog.ErrorS(nil, "ascend device memory request is out of range; memory unit is treated as MB not Byte, so a quantity such as 16Gi is invalid, request 16384 for 16GB instead",
-							"container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
-						return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is out of range; memory unit is treated as MB not Byte", mem.String())}
-					}
-					if dev.config.MemoryFactor > 1 {
-						rawMemnums := memnums
-						if memnums > math.MaxInt64/dev.config.MemoryFactor {
-							klog.ErrorS(nil, "ascend device memory request overflows int64 after applying memory factor; memory unit is treated as MB not Byte",
-								"container", ctr.Name, "raw", rawMemnums, "factor", dev.config.MemoryFactor)
-							return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %d overflows int64 after applying memory factor %d", rawMemnums, dev.config.MemoryFactor)}
-						}
-						memnums *= dev.config.MemoryFactor
-						klog.V(4).Infof("Update Ascend memory request. before %d, after %d, factor %d", rawMemnums, memnums, dev.config.MemoryFactor)
-					}
-					memnum = int(memnums)
+				memnums, ok := exactInt64Quantity(mem)
+				if !ok {
+					klog.ErrorS(nil, "ascend device memory request is not a plain integer", "container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is not a plain integer", mem.String())}
 				}
+				// Ascend memory is in MB, so a value as large as a byte quantity such as 16Gi is a wrong-unit mistake.
+				if memnums > math.MaxInt32 {
+					klog.ErrorS(nil, "ascend device memory request is out of range; memory unit is treated as MB not Byte, so a quantity such as 16Gi is invalid, request 16384 for 16GB instead",
+						"container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is out of range; memory unit is treated as MB not Byte", mem.String())}
+				}
+				if dev.config.MemoryFactor > 1 {
+					rawMemnums := memnums
+					if memnums > math.MaxInt64/dev.config.MemoryFactor {
+						klog.ErrorS(nil, "ascend device memory request overflows int64 after applying memory factor; memory unit is treated as MB not Byte",
+							"container", ctr.Name, "raw", rawMemnums, "factor", dev.config.MemoryFactor)
+						return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %d overflows int64 after applying memory factor %d", rawMemnums, dev.config.MemoryFactor)}
+					}
+					memnums *= dev.config.MemoryFactor
+					klog.V(4).Infof("Update Ascend memory request. before %d, after %d, factor %d", rawMemnums, memnums, dev.config.MemoryFactor)
+				}
+				memnum = int(memnums)
 			}
 
 			// Process Core Resources
@@ -871,6 +896,11 @@ func hamiCoreIncomingExclusive(dev *device.DeviceUsage, pod *corev1.Pod, self, c
 	return hamiCoreOthersOnDevice(dev, pod) > 0
 }
 
+// PodAcceptsDevice reports whether the pod's UUID annotations allow the NPU.
+func (npu *Devices) PodAcceptsDevice(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	return device.CheckUUID(pod.GetAnnotations(), dev.ID, npu.useUUIDAnno, npu.noUseUUIDAnno, npu.CommonWord())
+}
+
 func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	k := request
 	originReq := k.Nums
@@ -946,7 +976,9 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 		k.Memreq = trimmedMem
 	}
 	if vnpuMode == "" && !nodeSupportHamiCore && k.Nums > 1 && k.Memreq > 0 && k.Memreq != npu.config.MemoryAllocatable {
-		return false, nil, "vNPU not supported for multiple devices"
+		reason[common.ModeNotFit] += len(devices)
+		klog.V(4).InfoS("Node filtered: template mode cannot split memory across multiple vNPUs", "pod", klog.KObj(pod), "nums", k.Nums, "memreq", k.Memreq)
+		return false, nil, common.GenReason(reason, len(devices))
 	}
 	effectiveMode := vnpuMode
 	if effectiveMode == "" {

@@ -28,7 +28,6 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -270,6 +269,35 @@ func (u *wholeGPUUsage) deviceMemory(idx int) (nvml.Memory, bool) {
 	return mem, true
 }
 
+// NewWholeGPUUsageForTest returns the usage of a container that holds the whole
+// GPUs in uuids, read through nvmllib.
+func NewWholeGPUUsageForTest(nvmllib nvml.Interface, uuids ...string) UsageInfo {
+	return &wholeGPUUsage{nvmllib: nvmllib, uuids: uuids}
+}
+
+// stoppedWholeGPUUsage is the usage of a whole-GPU container that is not running.
+type stoppedWholeGPUUsage struct{ *wholeGPUUsage }
+
+func (stoppedWholeGPUUsage) DeviceMemoryTotal(int) uint64 { return 0 }
+func (stoppedWholeGPUUsage) DeviceSmUtil(int) uint64      { return 0 }
+
+// ForPod returns the usage of c given the status of its pod. An init container
+// and an app container can get the same card. NVML reports usage per card, so
+// it only counts for the one that is running.
+func (c *ContainerUsage) ForPod(pod *corev1.Pod) *ContainerUsage {
+	whole, ok := c.Info.(*wholeGPUUsage)
+	if !ok {
+		return c
+	}
+	status := containerStatus(pod, c.ContainerName)
+	if status == nil || status.State.Running != nil {
+		return c
+	}
+	stopped := *c
+	stopped.Info = stoppedWholeGPUUsage{whole}
+	return &stopped
+}
+
 // wholeGPUInputs carries one reconcile cycle's inputs across the l.mutex
 // boundary: prefetchWholeGPUInputs gathers them with the registry GET (network
 // IO) outside the lock; reconcileWholeGPULocked consumes them under it.
@@ -309,7 +337,7 @@ func (l *ContainerLister) prefetchWholeGPUInputs(pods []*corev1.Pod) *wholeGPUIn
 		if len(pod.Annotations) == 0 {
 			continue
 		}
-		podDevices, err := device.DecodePodDevices(nvidiaDeviceChecklist, pod.Annotations)
+		podDevices, err := decodeNvidiaAllocations(pod)
 		if err != nil {
 			klog.Warningf("wholegpu: failed to decode device annotations for pod %s/%s: %v", pod.Namespace, pod.Name, err)
 			continue
@@ -478,20 +506,32 @@ func (l *ContainerLister) reconcileWholeGPULocked(inputs *wholeGPUInputs) {
 // device plugin, so reconcileWholeGPU can look up each candidate device's
 // Devmem and Mode by UUID.
 func (l *ContainerLister) fetchNodeDevices() (map[string]*device.DeviceInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	node, err := l.clientset.CoreV1().Nodes().Get(ctx, l.nodeName, metav1.GetOptions{})
+	node, err := l.fetchNode()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get node %s: %w", l.nodeName, err)
+		return nil, err
 	}
+	return decodeNodeDevices(node)
+}
+
+// registeredDevices is fetchNodeDevices for scrapes. Like cachedNode it can
+// return the last known devices together with an error.
+func (l *ContainerLister) registeredDevices() (map[string]*device.DeviceInfo, error) {
+	node, err := l.cachedNode(context.Background(), time.Minute)
+	if node == nil {
+		return nil, err
+	}
+	devices, decodeErr := decodeNodeDevices(node)
+	return devices, errors.Join(err, decodeErr)
+}
+
+func decodeNodeDevices(node *corev1.Node) (map[string]*device.DeviceInfo, error) {
 	anno, ok := node.Annotations[nv.RegisterAnnos]
 	if !ok || anno == "" {
 		return map[string]*device.DeviceInfo{}, nil
 	}
 	dlist, err := device.UnMarshalNodeDevices(anno)
 	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal node %s register annotation: %w", l.nodeName, err)
+		return nil, fmt.Errorf("failed to unmarshal node %s register annotation: %w", node.Name, err)
 	}
 	devs := make(map[string]*device.DeviceInfo, len(dlist))
 	for _, d := range dlist {
@@ -584,7 +624,21 @@ func evaluateContainerWholeGPU(ctrDevs device.ContainerDevices, nodeDevs map[str
 	return confirmedWholeGPU, causeNotIndeterminate
 }
 
-// containerNameByIndex maps a ContainerDevices slot from device.DecodePodDevices
+// decodeNvidiaAllocations decodes the pod's NVIDIA allocation annotation into
+// the current slot layout, so its indices can be passed to containerNameByIndex.
+// Annotations written before v2.9.0 have no init container slots and are
+// aligned first; without that, an app container's devices map to an init
+// container.
+func decodeNvidiaAllocations(pod *corev1.Pod) (device.PodDevices, error) {
+	podDevices, err := device.DecodePodDevices(nvidiaDeviceChecklist, pod.Annotations)
+	if err != nil {
+		return nil, err
+	}
+	device.AlignLegacyInitSlots(pod, podDevices)
+	return podDevices, nil
+}
+
+// containerNameByIndex maps a ContainerDevices slot from decodeNvidiaAllocations
 // back to the pod's container name. Init containers occupy the leading
 // indices, matching the encoding order in the device plugin's Allocate path.
 func containerNameByIndex(pod *corev1.Pod, idx int) (string, bool) {

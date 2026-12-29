@@ -389,6 +389,7 @@ func TestTopologyGangNeedsDistinctNodes(t *testing.T) {
 // NamespaceSelector gating so a term aimed at another namespace does not
 // separate same-namespace siblings.
 func TestTopologyGangAntiAffinityNamespaceScope(t *testing.T) {
+	s := &Scheduler{}
 	makePod := func(ns string, labels map[string]string, namespaces []string, nsSelector *metav1.LabelSelector) *corev1.Pod {
 		pod := topologyPod(nil, labels)
 		pod.Namespace = ns
@@ -404,15 +405,15 @@ func TestTopologyGangAntiAffinityNamespaceScope(t *testing.T) {
 	}
 	a := makePod("train", map[string]string{"job": "train"}, nil, nil)
 	b := makePod("train", map[string]string{"job": "train"}, nil, nil)
-	assert.True(t, topologyGangAntiAffinityConflicts(a, b), "default scope is the pod namespace")
+	assert.True(t, s.topologyGangAntiAffinityConflicts(a, b), "default scope is the pod namespace")
 
 	otherNS := makePod("train", map[string]string{"job": "train"}, []string{"other"}, nil)
 	sameNS := makePod("train", map[string]string{"job": "train"}, nil, nil)
-	assert.False(t, topologyGangAntiAffinityMatches(otherNS, sameNS),
+	assert.False(t, s.topologyGangAntiAffinityMatches(otherNS, sameNS),
 		"a term scoped to another namespace must not match train siblings")
 
 	allNS := makePod("train", map[string]string{"job": "train"}, nil, &metav1.LabelSelector{})
-	assert.True(t, topologyGangAntiAffinityMatches(allNS, sameNS),
+	assert.True(t, s.topologyGangAntiAffinityMatches(allNS, sameNS),
 		"an empty NamespaceSelector matches every namespace")
 }
 
@@ -711,7 +712,7 @@ func TestApplyRemoteFleetCarriesUsageOntoMatchingCard(t *testing.T) {
 		{Device: &device.DeviceUsage{ID: "local-0", Type: "NVIDIA"}},
 	}}}
 	fleet := map[string]remoteFleetUse{}
-	recordRemoteFleet(fleet, device.PodDevices{
+	recordRemoteFleet(fleet, &corev1.Pod{}, device.PodDevices{
 		"RemoteGPU": {[]device.ContainerDevice{{UUID: "gpu-a/GPU-a", Type: "RemoteGPU", Usedmem: 40000, Usedcores: 50}}},
 	})
 	applyRemoteFleet(usage, fleet)
@@ -774,4 +775,50 @@ func TestTopologyGangSearchNodesIncludesNominatedReservations(t *testing.T) {
 	usage := out["gang-b"].Devices.DeviceLists[0].Device
 	assert.Equal(t, int64(1), usage.Used)
 	assert.Equal(t, int64(60), usage.Usedcores)
+}
+
+func TestTopologyGangNativeFitsInitBeforeSidecar(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	cpu := func(n string) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(n)}}
+	}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{
+			{Name: "init", Resources: cpu("4")},
+			{Name: "sidecar", RestartPolicy: &always, Resources: cpu("4")},
+		},
+		Containers: []corev1.Container{{Name: "app", Resources: cpu("1")}},
+	}}
+	node := &corev1.Node{Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")}}}
+	fit := (&Scheduler{}).topologyGangNodeAssignment("node", &NodeUsage{Node: node}, []topologyGangMember{{pod: pod}}, nil)
+	require.Equal(t, 1, fit.capacity, "init exits before the sidecar starts, so peak CPU is five")
+	pod.Spec.InitContainers[0], pod.Spec.InitContainers[1] = pod.Spec.InitContainers[1], pod.Spec.InitContainers[0]
+	fit = (&Scheduler{}).topologyGangNodeAssignment("node", &NodeUsage{Node: node}, []topologyGangMember{{pod: pod}}, nil)
+	require.Equal(t, 0, fit.capacity, "the sidecar stays running during a later init")
+}
+
+func TestTopologyGangPendingDownsize(t *testing.T) {
+	cpu := func(value string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(value)}
+	}
+	node := makeNodeWithLabels("n1", nil)
+	node.Status.Allocatable = cpu("4")
+	usage := &NodeUsage{Node: node}
+	resident := &corev1.Pod{
+		Spec:   corev1.PodSpec{NodeName: node.Name, Containers: []corev1.Container{{Name: "worker", Resources: corev1.ResourceRequirements{Requests: cpu("1")}}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "worker", AllocatedResources: cpu("3")}}},
+	}
+	sibling := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: cpu("2")}}}}}
+	members := []topologyGangMember{{pod: sibling}}
+	placed := []*corev1.Pod{resident}
+	s := NewScheduler()
+	for _, tc := range []struct {
+		allocated string
+		fits      bool
+	}{{"3", false}, {"1", true}} {
+		resident.Status.ContainerStatuses[0].AllocatedResources = cpu(tc.allocated)
+		fit := s.topologyGangNodeAssignment(node.Name, usage, members, placed)
+		assert.Equal(t, tc.fits, len(fit.admits) == 1, "allocated CPU %s", tc.allocated)
+		assert.Equal(t, tc.fits, s.topologyGangNodeSetFits(node.Name, usage, members, []int{0}, placed), "allocated CPU %s", tc.allocated)
+	}
 }

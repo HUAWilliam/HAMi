@@ -42,6 +42,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	listerscorev1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -220,8 +222,14 @@ func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.
 	}
 	// The API server checks these quantities only after mutating admission,
 	// and accepts a whole number past int64 that the scheduler cannot read.
-	if _, _, err := requestedCards(ctr); err != nil {
+	count, _, err := requestedCards(ctr)
+	if err != nil {
 		return false, err
+	}
+	// An explicit zero still identifies the resource to the webhook, but
+	// this container has no server and must keep its own CUDA environment.
+	if count == 0 {
+		return true, nil
 	}
 	if err := armClientLibraries(ctr, pod); err != nil {
 		return false, err
@@ -297,8 +305,9 @@ func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 }
 
 // WaitForFleet remembers a pod the scheduler could not place, so that the
-// pool requeues it once the lupine fleet changes. Fit is not enough for this:
-// with no lupine server registered, no node offers a card and Fit never runs.
+// pool requeues it once the fleet changes or a foreign client leaves. Fit is
+// not enough for this: with no lupine server registered, no node offers a card
+// and Fit never runs.
 // rev is the FleetRevision the placement attempt ran against; a pod refused on
 // an older fleet is requeued at once instead of waiting for the next change.
 func (dev *RemoteGPUDevices) WaitForFleet(pod *corev1.Pod, rev uint64) {
@@ -308,6 +317,12 @@ func (dev *RemoteGPUDevices) WaitForFleet(pod *corev1.Pod, rev uint64) {
 // FleetRevision changes whenever the lupine fleet does.
 func (dev *RemoteGPUDevices) FleetRevision() uint64 {
 	return dev.pool.revision()
+}
+
+// SetPodLister makes the pool read reservations from the scheduler's Pod
+// informer instead of listing every pod from the API server.
+func (dev *RemoteGPUDevices) SetPodLister(lister listerscorev1.PodLister, synced cache.InformerSynced) {
+	dev.pool.setPodLister(lister, synced)
 }
 
 func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]string, pd device.PodDevices) map[string]string {
@@ -322,15 +337,14 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 	// Book the cards straight away. The pool rebuilds its reservation set from
 	// pod annotations at most once per poolTTL, so without this two pods
 	// scheduled inside the same window both see this card as free.
-	var booked device.ContainerDevices
+	dev.pool.bookShares(podKey(pod), podHostname(pod), allocationShares(pod, devList))
+
 	index := map[string]int{}
 	for _, ctrDevs := range devList {
 		for _, d := range ctrDevs {
-			booked = append(booked, d)
 			index[d.UUID] = d.Idx
 		}
 	}
-	dev.pool.book(podKey(pod), podHostname(pod), booked)
 
 	// The pod's server sees only the pod's cards, and numbers them in PCI bus
 	// order, which is the order of the device plugin's NVML indices.
@@ -403,10 +417,63 @@ func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
 }
 
+// ReleaseUnpinnedReservation is ReleaseReservation for a failure seen by the
+// informer. It can be late, so it must not take the booking a Bind works with.
+func (dev *RemoteGPUDevices) ReleaseUnpinnedReservation(pod *corev1.Pod) {
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	if key := podKey(pod); !dev.pool.binding[key] {
+		dev.pool.dropBookingLocked(key)
+	}
+}
+
 // UnpinReservation lets a booking pinned by ValidateReservedServer age out
 // again, from now if the pod bound.
 func (dev *RemoteGPUDevices) UnpinReservation(pod *corev1.Pod, bound bool) {
 	dev.pool.unpin(podKey(pod), bound)
+}
+
+// AssumeGone makes Fit count the cards of the pods in gone as free while it
+// places pod, until the returned function is called. Preempt leaves its victims
+// out of the node usage, but Fit reads who holds a card from the pool. pod is
+// matched by pointer, so callers pass a private copy.
+func (dev *RemoteGPUDevices) AssumeGone(pod *corev1.Pod, gone map[types.UID]struct{}) func() {
+	keys := make([]string, 0, len(gone))
+	for uid := range gone {
+		keys = append(keys, string(uid))
+	}
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	dev.pool.leaving[pod] = keys
+	return func() {
+		dev.pool.mu.Lock()
+		defer dev.pool.mu.Unlock()
+		delete(dev.pool.leaving, pod)
+	}
+}
+
+// HoldFrom makes Fit for pod count the cards planned for nominated as taken,
+// until the returned function is called. The node usage has them only on the
+// node each is nominated to, while every client node offers the same cards.
+func (dev *RemoteGPUDevices) HoldFrom(pod *corev1.Pod, nominated []*device.PodInfo) func() {
+	shares := map[string][]share{}
+	for _, holder := range nominated {
+		for id, s := range allocationShares(holder.Pod, holder.RawDevices[RemoteGPUCommonWord]) {
+			shares[id] = append(shares[id], s)
+		}
+	}
+	if len(shares) == 0 {
+		return func() {}
+	}
+	key := podKey(pod)
+	dev.pool.mu.Lock()
+	defer dev.pool.mu.Unlock()
+	dev.pool.promised[key] = shares
+	return func() {
+		dev.pool.mu.Lock()
+		defer dev.pool.mu.Unlock()
+		delete(dev.pool.promised, key)
+	}
 }
 
 // podUID is the identity a booking is filed under.
@@ -497,7 +564,7 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		// the first refusal stands rather than becoming a refusal with nothing
 		// to say: the pod cannot be placed either way, and kube-scheduler
 		// still needs a reason for it.
-		cards, _ := dev.pool.allocationSnapshot("")
+		cards, _ := dev.pool.allocationSnapshot()
 		if intact := dev.pool.matchingServers(selector, dev.serversStillWhole(byServer, servers, cards)); len(intact) > 0 {
 			fit, tmpDevs, reason, _ = dev.tryFit(byServer, intact, request, requirements, pod, own, allocated)
 		}
@@ -519,7 +586,7 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 	}
 	server, _ := committedAllocation(&allocated, pod)
 	if server == "" {
-		if selector != nil && PodRequestsRemoteGPU(pod) {
+		if PodRequestsRemoteGPU(pod) {
 			return fmt.Errorf("no Lupine server is reserved for RemoteGPU pod")
 		}
 		return nil
@@ -612,6 +679,7 @@ func PodRequestsRemoteGPU(pod *corev1.Pod) bool {
 // done before the next container starts. Sidecars and app containers run
 // together.
 type phasedRequest struct {
+	slot         int
 	request      device.ContainerDeviceRequest
 	ordinaryInit bool
 }
@@ -633,23 +701,23 @@ func (dev *RemoteGPUDevices) podRequests(pod *corev1.Pod) ([]phasedRequest, erro
 		return nil, nil
 	}
 	requests := make([]phasedRequest, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))
-	add := func(ctr *corev1.Container, ordinary bool) error {
+	add := func(ctr *corev1.Container, slot int) error {
 		request, err := dev.GenerateResourceRequests(ctr)
 		if err != nil {
 			return err
 		}
 		if request.Nums > 0 {
-			requests = append(requests, phasedRequest{request: request, ordinaryInit: ordinary})
+			requests = append(requests, phasedRequest{request: request, slot: slot, ordinaryInit: ordinaryInit(pod, slot)})
 		}
 		return nil
 	}
 	for i := range pod.Spec.InitContainers {
-		if err := add(&pod.Spec.InitContainers[i], ordinaryInit(pod, i)); err != nil {
+		if err := add(&pod.Spec.InitContainers[i], i); err != nil {
 			return nil, err
 		}
 	}
 	for i := range pod.Spec.Containers {
-		if err := add(&pod.Spec.Containers[i], false); err != nil {
+		if err := add(&pod.Spec.Containers[i], len(pod.Spec.InitContainers)+i); err != nil {
 			return nil, err
 		}
 	}
@@ -724,6 +792,8 @@ type cardState struct {
 	// pod hold, which the request may share without limit on users.
 	others cardUsage
 	own    share
+	// mutex is set when the pod runs under the mutex GPU scheduler policy.
+	mutex bool
 }
 
 func (c cardState) usedMem() int64 {
@@ -741,6 +811,8 @@ func (c cardState) check(request device.ContainerDeviceRequest) (reason string, 
 	case !c.d.Health:
 		return common.CardNotHealth, false
 	case c.others.foreign:
+		return common.ExclusiveDeviceAllocateConflict, true
+	case c.mutex && c.others.users > 0:
 		return common.ExclusiveDeviceAllocateConflict, true
 	case request.Memreq > 0 && c.d.Totalmem < request.Memreq:
 		return common.CardInsufficientMemory, false
@@ -819,7 +891,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	// Missing or changed cards and failed reservation reads must not be
 	// treated as free just because the caller's cached usage still reports
 	// them healthy. Cards and holders are read under one lock.
-	live, holders := dev.pool.allocationSnapshot(podKey(pod))
+	live, holders := dev.pool.snapshotFor(pod)
 	whole := map[string]bool{}
 	for _, server := range dev.serversStillWhole(byServer, servers, live) {
 		whole[server] = true
@@ -828,9 +900,11 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	type candidate struct {
 		server string
 		cards  []cardState
-		picked []int // the cards this container gets
-		usable int   // cards that could serve it
+		plan   device.PodSingleDevice // all grants when choosing a shared endpoint
+		picked []int                  // the cards this container gets
+		usable int                    // cards that could serve it
 	}
+	isMutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 	candidates := make([]candidate, 0, len(servers))
 	for _, server := range servers {
 		if !whole[server] {
@@ -847,7 +921,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 			cur.Index, cur.Count, cur.Totalmem, cur.Totalcore = lc.Index, lc.Count, lc.Devmem, lc.Devcore
 			cur.Health = d.Health && lc.Health
 			d = &cur
-			st := cardState{d: d, others: holders[d.ID], own: own[d.ID]}
+			st := cardState{d: d, others: holders[d.ID], own: own[d.ID], mutex: isMutex}
 			// The node's usage view covers pods on this client node, which the
 			// pool counts too, plus this pod's earlier containers. Taking the
 			// larger of the two views never counts a pod twice.
@@ -858,12 +932,13 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 		}
 		picked, usable, busy := pick(c.cards, request, reason)
 		contended = contended || busy
-		fits, busy := podFits(c.cards, requirements)
+		plan, fits, busy := podFits(c.cards, requirements)
 		contended = contended || busy
 		if picked == nil || !fits {
 			reason[common.NodeInsufficientDevice]++
 			continue
 		}
+		c.plan = plan
 		c.picked, c.usable = picked, usable
 		candidates = append(candidates, c)
 	}
@@ -881,7 +956,15 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 		for _, i := range c.picked {
 			grants = append(grants, grant(c.cards[i], request))
 		}
-		if !device.FitPodQuota(pod, allocated, RemoteGPUDevice, grants) {
+		// The first grant pins the endpoint. Check quota as it will look
+		// at the last request, including any later whole-card grants.
+		prior, current := allocated, grants
+		if c.plan != nil {
+			last := len(c.plan) - 1
+			prior = &device.PodDevices{RemoteGPUDevice: c.plan[:last]}
+			current = c.plan[last]
+		}
+		if !device.FitPodQuota(pod, prior, RemoteGPUDevice, current) {
 			reason[common.ResourceQuotaNotFit] += len(c.picked)
 			continue
 		}
@@ -904,21 +987,31 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 //
 // It also reports whether another pod stood in the way of a request, which a
 // fresh read of the pool may show has gone.
-func podFits(cards []cardState, requests []phasedRequest) (fits, contended bool) {
+//
+// For a multi-container choice, return the grants in their original pod
+// slots so quota accounting can distinguish ordinary init from concurrent use.
+func podFits(cards []cardState, requests []phasedRequest) (device.PodSingleDevice, bool, bool) {
+	var plan device.PodSingleDevice
+	if len(requests) > 1 {
+		plan = make(device.PodSingleDevice, requests[len(requests)-1].slot+1)
+	}
 	cards = slices.Clone(cards)
 	for _, r := range requests {
 		picked, _, busy := pick(cards, r.request, nil)
 		if picked == nil {
-			return false, busy
-		}
-		if r.ordinaryInit {
-			continue
+			return nil, false, busy
 		}
 		for _, i := range picked {
-			cards[i].own = cards[i].own.add(grantShare(grant(cards[i], r.request)))
+			g := grant(cards[i], r.request)
+			if plan != nil {
+				plan[r.slot] = append(plan[r.slot], g)
+			}
+			if !r.ordinaryInit {
+				cards[i].own = cards[i].own.add(grantShare(g))
+			}
 		}
 	}
-	return true, false
+	return plan, true, false
 }
 
 // resourceQuantity reads a resource from limits, falling back to requests.
@@ -1005,6 +1098,10 @@ func setEnv(ctr *corev1.Container, env corev1.EnvVar) {
 	for i := range ctr.Env {
 		if ctr.Env[i].Name == env.Name {
 			ctr.Env[i] = env
+			// Kubelet uses the last value. Keep the first position for
+			// expansion by later variables, but remove any shadowing entries.
+			tail := slices.DeleteFunc(ctr.Env[i+1:], func(e corev1.EnvVar) bool { return e.Name == env.Name })
+			ctr.Env = ctr.Env[:i+1+len(tail)]
 			return
 		}
 	}

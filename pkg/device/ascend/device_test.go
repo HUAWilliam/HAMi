@@ -19,6 +19,7 @@ package ascend
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"strconv"
@@ -35,9 +36,25 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+func TestEnabled(t *testing.T) {
+	previous := enableAscend
+	t.Cleanup(func() { enableAscend = previous })
+	fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	ParseConfig(fs)
+	for _, value := range []string{"true", "false"} {
+		if err := fs.Set("enable-ascend", value); err != nil {
+			t.Fatal(err)
+		}
+		if Enabled() != (value == "true") {
+			t.Fatalf("Enabled() does not match enable-ascend=%s", value)
+		}
+	}
+}
 
 func Test_InitDevices(t *testing.T) {
 	tests := []struct {
@@ -1145,6 +1162,95 @@ func Test_MutateAdmission_OverwriteEnvInjectsEmptyForNonAscendContainer(t *testi
 		}
 	}
 	assert.Equal(t, emptyCount, 1, "expected exactly one empty ASCEND_VISIBLE_DEVICES")
+}
+
+// A container that asks for 0 NPUs runs beside one that asks for some, under the
+// pod's Ascend runtime class, so it has to be hidden from the NPUs as well.
+func Test_MutateAdmission_OverwriteEnvHidesNPUsFromZeroCountContainer(t *testing.T) {
+	allResNames := []corev1.ResourceName{
+		"huawei.com/Ascend910A",
+		"huawei.com/Ascend910B4",
+	}
+	mkDev := func(resourceName string) *Devices {
+		return &Devices{
+			config: VNPUConfig{
+				ResourceName:       resourceName,
+				ResourceMemoryName: resourceName + "-memory",
+				MemoryAllocatable:  int64(32768),
+				MemoryCapacity:     int64(32768),
+				Templates:          []Template{{Name: "vir08", Memory: int64(8738), AICore: int64(8)}},
+			},
+			overwriteEnv:           true,
+			allAscendResourceNames: allResNames,
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		annos     map[string]string
+		wantEmpty int
+	}{
+		{name: "overwrite env on", wantEmpty: 1},
+		{name: "turned off for the pod", annos: map[string]string{util.OverwriteEnvAnnotationKey: "false"}, wantEmpty: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctr := corev1.Container{
+				Name: "zero",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					"huawei.com/Ascend910A": resource.MustParse("0"),
+				}},
+				Env: []corev1.EnvVar{
+					{Name: "ASCEND_VISIBLE_DEVICES", Value: "2"}, // image-baked leak
+				},
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: tc.annos}}
+			for _, name := range allResNames {
+				_, err := mkDev(string(name)).MutateAdmission(&ctr, pod)
+				assert.NilError(t, err)
+			}
+			emptyCount := 0
+			for _, e := range ctr.Env {
+				if e.Name == "ASCEND_VISIBLE_DEVICES" && e.Value == "" {
+					emptyCount++
+				}
+			}
+			assert.Equal(t, emptyCount, tc.wantEmpty, "empty ASCEND_VISIBLE_DEVICES entries")
+			assert.Equal(t, lastEnvValueEquals(ctr.Env, "ASCEND_VISIBLE_DEVICES", ""), tc.wantEmpty == 1)
+		})
+	}
+}
+
+// A container may ask for 0 NPUs of one chip and some of another. The
+// device plugin of the other chip serves its NPUs through the same
+// ASCEND_VISIBLE_DEVICES, so the chip asked for 0 must not empty it.
+func Test_MutateAdmission_ZeroCountKeepsNPUsOfAnotherChip(t *testing.T) {
+	allResNames := []corev1.ResourceName{
+		"huawei.com/Ascend910A",
+		"huawei.com/Ascend910B4",
+	}
+	dev := &Devices{
+		config: VNPUConfig{
+			ResourceName:       "huawei.com/Ascend910A",
+			ResourceMemoryName: "huawei.com/Ascend910A-memory",
+			MemoryAllocatable:  int64(32768),
+			MemoryCapacity:     int64(32768),
+			Templates:          []Template{{Name: "vir08", Memory: int64(8738), AICore: int64(8)}},
+		},
+		overwriteEnv:           true,
+		allAscendResourceNames: allResNames,
+	}
+	ctr := corev1.Container{
+		Name: "mixed",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"huawei.com/Ascend910A":  resource.MustParse("0"),
+			"huawei.com/Ascend910B4": resource.MustParse("1"),
+		}},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}}
+	_, err := dev.MutateAdmission(&ctr, pod)
+	assert.NilError(t, err)
+	for _, e := range ctr.Env {
+		assert.Assert(t, e.Name != "ASCEND_VISIBLE_DEVICES", "the 910B4 NPU must stay visible, got %+v", ctr.Env)
+	}
 }
 
 func Test_MutateAdmission_OverwriteEnvLastWinsInjectsAfterRealValue(t *testing.T) {
@@ -3406,11 +3512,13 @@ func TestDevices_ModeAgnosticMemoryIsResolvedPerCandidateNode(t *testing.T) {
 	hamiCoreAllocation := allocation
 
 	for _, test := range []struct {
-		name string
-		node *device.NodeInfo
-		want bool
+		name       string
+		node       *device.NodeInfo
+		want       bool
+		wantReason string
 	}{
-		{name: "template node rejects a fractional multi-device request", node: templateNode, want: false},
+		{name: "template node rejects a fractional multi-device request", node: templateNode, want: false,
+			wantReason: common.GenReason(map[string]int{common.ModeNotFit: 2}, 2)},
 		{name: "hami-core node accepts an exact multi-device request", node: hamiCoreNode, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -3427,6 +3535,7 @@ func TestDevices_ModeAgnosticMemoryIsResolvedPerCandidateNode(t *testing.T) {
 			})
 			fit, result, reason := dev.Fit(multiDevices, multiRequest, pod, test.node, &device.PodDevices{})
 			assert.Equal(t, fit, test.want, reason)
+			assert.Equal(t, reason, test.wantReason)
 			if test.want {
 				assert.Equal(t, len(result[dev.CommonWord()]), 2)
 				assert.Equal(t, result[dev.CommonWord()][0].Usedmem, int64(8000))
@@ -4755,4 +4864,125 @@ func TestGetNodeDevicesEmptyInventory(t *testing.T) {
 		Annotations: map[string]string{dev.nodeRegisterAnno: "invalid"},
 	}})
 	assert.Assert(t, err != nil)
+}
+
+func Test_GenerateResourceRequests_NonIntegerMemory(t *testing.T) {
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceCoreName:   "huawei.com/Ascend910B3-core",
+		ResourceMemoryName: "huawei.com/Ascend910B3-memory",
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	for _, raw := range []string{"100m", "1.5", "1e19"} {
+		t.Run(raw, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(raw),
+					},
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.ErrorContains(t, err, "is not a plain integer")
+			assert.Equal(t, got, device.ContainerDeviceRequest{})
+		})
+	}
+	for _, tc := range []struct {
+		raw      string
+		wantMem  int64
+		wantMemP int64
+	}{
+		{raw: "0m", wantMem: 0, wantMemP: 100},
+		{raw: "1000m", wantMem: 1, wantMemP: 0},
+		{raw: "1.0", wantMem: 1, wantMemP: 0},
+	} {
+		t.Run("exact-"+tc.raw, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(tc.raw),
+					},
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.NilError(t, err)
+			assert.Equal(t, got.Memreq, tc.wantMem)
+			assert.Equal(t, got.MemPercentagereq, tc.wantMemP)
+		})
+	}
+}
+
+func Test_MutateAdmission_RejectsFractionalMemory(t *testing.T) {
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceCoreName:   "huawei.com/Ascend910B3-core",
+		ResourceMemoryName: "huawei.com/Ascend910B3-memory",
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	for _, raw := range []string{"100m", "1.5"} {
+		t.Run(raw, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}}
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(raw),
+					},
+				},
+			}
+			ok, err := dev.MutateAdmission(ctr, pod)
+			assert.Equal(t, ok, false)
+			assert.ErrorContains(t, err, "is not a plain integer")
+		})
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-ok", Namespace: "default"}}
+	ctr := &corev1.Container{
+		Name: "c",
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				"huawei.com/Ascend910B3":        resource.MustParse("1"),
+				"huawei.com/Ascend910B3-memory": resource.MustParse("1024"),
+			},
+		},
+	}
+	ok, err := dev.MutateAdmission(ctr, pod)
+	assert.NilError(t, err)
+	assert.Equal(t, ok, true)
+}
+
+// Kubernetes sets no limit from a request, so memory given only in requests has
+// to be read there. It used to be replaced with the whole card.
+func Test_MutateAdmission_MemoryOnlyInRequests(t *testing.T) {
+	const memory = corev1.ResourceName("huawei.com/Ascend910B3-memory")
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceMemoryName: string(memory),
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	container := func(raw string) *corev1.Container {
+		return &corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{
+			Limits:   corev1.ResourceList{"huawei.com/Ascend910B3": resource.MustParse("1")},
+			Requests: corev1.ResourceList{memory: resource.MustParse(raw)},
+		}}
+	}
+
+	_, err := dev.MutateAdmission(container("100m"), &corev1.Pod{})
+	assert.ErrorContains(t, err, "is not a plain integer")
+
+	ctr := container("1024")
+	_, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, ctr.Resources.Limits.Name(memory, resource.DecimalSI).Value(), int64(1024))
+	assert.Equal(t, ctr.Resources.Requests.Name(memory, resource.DecimalSI).Value(), int64(1024))
 }

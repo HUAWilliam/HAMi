@@ -223,7 +223,17 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 		}
 	}
 
-	nodeUsageMap, _, failedNodes, err := s.getNodesUsage(&[]string{req.NodeName}, pod)
+	nodeNames := []string{req.NodeName}
+	podsInfo := append(s.podManager.ListPodsInfoForNodes(&nodeNames), s.reservedFrom(pod, nil)...)
+	if req.Strict {
+		// Strict refits fail the pod, so account for devices planned for
+		// nominated pods the same way Filter does. Best-effort refits keep
+		// kubelet's own selection on failure and must not leave accounting
+		// on a different device from the one the container uses.
+		podsInfo = append(podsInfo, s.nominatedReservations(pod)...)
+	}
+
+	nodeUsageMap, _, failedNodes, err := s.nodesUsageFrom(&nodeNames, pod, podsInfo, nil)
 	if err != nil {
 		return refuse(pod, metrics.FailureReasonInternal, "cannot compute node usage: %v", err)
 	}
@@ -247,21 +257,13 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 		return refuse(pod, metrics.FailureReasonInternal, "invalid device scoring weights: %v", err)
 	}
 
-	// Seed the fit with the pod's other container allocations so exclusivity
-	// and custom filter rules see them, and release the pod's quota usage so
-	// the namespace quota check does not count the pod against itself.
-	devinput := device.PodDevices{}
-	for deviceType, single := range aligned {
-		for containerIndex, containerDevices := range single {
-			if deviceType == req.DeviceType && containerIndex == alignedIndex {
-				continue
-			}
-			if len(containerDevices) == 0 {
-				continue
-			}
-			devinput[deviceType] = append(devinput[deviceType], containerDevices)
-		}
-	}
+	// Seed the fit with the pod's aligned container layout (clearing only the
+	// container being refitted) so exclusivity, custom filter rules, and
+	// FitPodQuota all observe the real init/sidecar/app container positions,
+	// and release the pod's quota usage so the namespace quota check does not
+	// count the pod against itself.
+	devinput := aligned.DeepCopy()
+	devinput[req.DeviceType][alignedIndex] = nil
 	seeded := len(devinput[req.DeviceType])
 	s.quotaManager.RmUsage(pod, pi.Devices)
 	failWithQuotaRestore := func(reason metrics.SchedulerFailureReason, format string, args ...any) device.NumaRefitResponse {
@@ -276,7 +278,10 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 		Memreq:   current[0].Usedmem,
 		Coresreq: current[0].Usedcores,
 	}}
+	releaseContainerSlot := device.WithQuotaContainerSlot(pod, alignedIndex)
+	defer releaseContainerSlot()
 	fit, reason := fitInRestrictedDevices(nodeUsage, requests, req.DeviceType, req.AllowedDeviceUUIDs, pod, nodeUsage.NodeInfo, &devinput, weights)
+	releaseContainerSlot()
 	if !fit {
 		return failWithQuotaRestore(metrics.FailureReasonNoFit, "no allowed device fits: %s", reason)
 	}
@@ -286,10 +291,9 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	}
 	newDevices := selected[seeded]
 
-	// The restricted fit seeds only non-empty, non-target allocations, so its
-	// quota check cannot preserve the container indexes used to distinguish init
-	// and app usage. Validate the selected devices at the container positions
-	// of the aligned layout before changing annotations or cached accounting.
+	// Defense-in-depth: validate the selected devices at the container
+	// positions of the aligned layout before changing annotations or cached
+	// accounting (covering backends or test schedulers not using FitPodQuota).
 	refitted := append(device.PodSingleDevice{}, aligned[req.DeviceType]...)
 	refitted[alignedIndex] = newDevices
 	hypothetical := make(device.PodDevices, len(aligned))

@@ -16,51 +16,9 @@ set -o errexit  # Exit immediately if a command exits with a non-zero status
 set -o nounset  # Exit if an unset variable is referenced
 set -o pipefail # Exit if any command in a pipeline fails
 
-MIN_Go_VERSION=1.27.0
-
 # Check if a command exists.
 function util::cmd_exist {
   command -v "${1}" >/dev/null 2>&1
-}
-
-# Verify Go version.
-function util::verify_go_version {
-  local go_version
-  IFS=" " read -ra go_version <<<"$(GOFLAGS='' go version)"
-  if [[ "${go_version[2]}" == "devel" ]]; then
-    return 0
-  fi
-  util::vercomp "${go_version[2]#go}" "${MIN_Go_VERSION}"
-  if [[ $? -eq 2 ]]; then
-    echo "Detected go version: ${go_version[*]}."
-    echo "Requires ${MIN_Go_VERSION} or greater."
-    echo "Please install ${MIN_Go_VERSION} or later."
-    exit 1
-  fi
-}
-
-# Version comparison function.
-function util::vercomp {
-  if [[ $1 == $2 ]]; then
-    return 0
-  fi
-  local IFS=.
-  local i ver1=($1) ver2=($2)
-  for ((i=${#ver1[@]}; i<${#ver2[@]}; i++)); do
-    ver1[i]=0
-  done
-  for ((i=0; i<${#ver1[@]}; i++)); do
-    if [[ -z ${ver2[i]} ]]; then
-      ver2[i]=0
-    fi
-    if ((10#${ver1[i]} > 10#${ver2[i]})); then
-      return 1
-    fi
-    if ((10#${ver1[i]} < 10#${ver2[i]})); then
-      return 2
-    fi
-  done
-  return 0
 }
 
 # Install Helm.
@@ -73,12 +31,14 @@ function util::install_helm {
   local get_helm_ref="8eb65528be9bcf8c40096d386c6eef901537f56f"
   local get_helm_sha256="38b65f882d9cae3891755bdb03becc6a01ae6f9cb24826c191f219ddfee70a5d"
   local helm_version="v3.22.1"
-  local get_helm_script
-  get_helm_script=$(mktemp)
-  trap 'rm -f "${get_helm_script}"' EXIT
-  curl -sSfL "https://raw.githubusercontent.com/helm/helm/${get_helm_ref}/scripts/get-helm-3" -o "${get_helm_script}"
-  echo "${get_helm_sha256}  ${get_helm_script}" | sha256sum -c -
-  bash "${get_helm_script}" --version "${helm_version}"
+  # Kept in memory, so there is no temporary file to clean up.
+  local get_helm
+  get_helm=$(curl -sSfL "https://raw.githubusercontent.com/helm/helm/${get_helm_ref}/scripts/get-helm-3")
+  if [[ "$(sha256sum <<<"${get_helm}")" != "${get_helm_sha256}"* ]]; then
+    echo "[Error] The checksum of the Helm installer does not match." >&2
+    return 1
+  fi
+  bash -c "${get_helm}" get-helm-3 --version "${helm_version}"
 }
 
 # Execute a command and capture output.

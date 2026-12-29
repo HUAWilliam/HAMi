@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -355,16 +356,6 @@ func Test_MutateAdmission_CoresValidation(t *testing.T) {
 
 func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 	ptr := func(v int64) *int64 { return &v }
-	clone := func(in corev1.ResourceList) corev1.ResourceList {
-		if in == nil {
-			return nil
-		}
-		out := corev1.ResourceList{}
-		for k, v := range in {
-			out[k] = v.DeepCopy()
-		}
-		return out
-	}
 
 	defaultConfig := NvidiaConfig{
 		ResourceCountName:            "nvidia.com/gpu",
@@ -373,6 +364,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		ResourceCoreName:             "nvidia.com/gpucores",
 		DefaultGPUNum:                1,
 	}
+	defaultMemoryConfig := defaultConfig
+	defaultMemoryConfig.DefaultMemory = 2000
 
 	tests := []struct {
 		name             string
@@ -417,6 +410,24 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 			config: defaultConfig,
 			limits: corev1.ResourceList{
 				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore:   true,
+			expectCore: 100,
+		},
+		{
+			name:   "no memory fields with a default memory stays shareable",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore: false,
+		},
+		{
+			name:   "full percentage with a default memory is exclusive",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":               resource.MustParse("1"),
+				"nvidia.com/gpumem-percentage": resource.MustParse("100"),
 			},
 			wantCore:   true,
 			expectCore: 100,
@@ -486,8 +497,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
-					Limits:   clone(tt.limits),
-					Requests: clone(tt.requests),
+					Limits:   maps.Clone(tt.limits),
+					Requests: maps.Clone(tt.requests),
 				},
 			}
 			dev := &NvidiaGPUDevices{config: tt.config}
@@ -2757,6 +2768,55 @@ func TestMutateAdmission_OverwriteEnv(t *testing.T) {
 	assert.Assert(t, found, "expected NVIDIA_VISIBLE_DEVICES=none env")
 }
 
+func TestMutateAdmission_OverwriteEnvZeroGPUInMixedPod(t *testing.T) {
+	dev := &NvidiaGPUDevices{
+		config: NvidiaConfig{
+			ResourceCountName:            "nvidia.com/gpu",
+			ResourceMemoryName:           "nvidia.com/gpumem",
+			ResourceCoreName:             "nvidia.com/gpucores",
+			ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+			DefaultGPUNum:                1,
+			RuntimeClassName:             "nvidia",
+			OverwriteEnv:                 true,
+		},
+	}
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "gpu",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"nvidia.com/gpu": *resource.NewQuantity(1, resource.DecimalSI),
+						},
+					},
+				},
+				{
+					Name: "zero-gpu",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"nvidia.com/gpu":    *resource.NewQuantity(0, resource.DecimalSI),
+							"nvidia.com/gpumem": *resource.NewQuantity(0, resource.DecimalSI),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	gotGPU, err := dev.MutateAdmission(&pod.Spec.Containers[0], pod)
+	assert.NilError(t, err)
+	assert.Equal(t, gotGPU, true)
+	assert.Assert(t, pod.Spec.RuntimeClassName != nil && *pod.Spec.RuntimeClassName == "nvidia")
+	assert.Assert(t, !hasEnvVarWithValue(pod.Spec.Containers[0].Env, "NVIDIA_VISIBLE_DEVICES", "none"))
+
+	gotZero, err := dev.MutateAdmission(&pod.Spec.Containers[1], pod)
+	assert.NilError(t, err)
+	assert.Equal(t, gotZero, false)
+	assert.Equal(t, pod.Spec.Containers[1].Resources.Limits["nvidia.com/gpu"], *resource.NewQuantity(0, resource.DecimalSI))
+	assert.Assert(t, hasEnvVarWithValue(pod.Spec.Containers[1].Env, "NVIDIA_VISIBLE_DEVICES", "none"))
+}
+
 func TestMutateAdmissionManagedEnvIsIdempotent(t *testing.T) {
 	tests := []struct {
 		name string
@@ -4494,4 +4554,35 @@ func TestFit_TopologyWithNumaBindingMIGSameCardFallback(t *testing.T) {
 		"the only card on NUMA 0 must supply both instances")
 	assert.Equal(t, result[NvidiaGPUDevice][0].UUID, "dev-0")
 	assert.Equal(t, result[NvidiaGPUDevice][1].UUID, "dev-0")
+}
+
+// TestFit_NumaBindingInsufficientCandidatesExcludesNumaNotFit verifies that
+// non-topology numa-bind does not report NumaNotFit when fewer than originReq
+// usable devices exist across the node.
+func TestFit_NumaBindingInsufficientCandidatesExcludesNumaNotFit(t *testing.T) {
+	config := NvidiaConfig{
+		ResourceCountName:            "nvidia.com/gpu",
+		ResourceMemoryName:           "nvidia.com/gpumem",
+		ResourceCoreName:             "nvidia.com/gpucores",
+		ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+	}
+	nv := InitNvidiaDevice(config)
+	devices := []*device.DeviceUsage{
+		{ID: "dev-0", Index: 0, Used: 1, Count: 10, Totalmem: 8192, Totalcore: 100, Type: NvidiaGPUDevice, Health: true, Numa: 0},
+		{ID: "dev-1", Index: 1, Used: 0, Count: 10, Totalmem: 8192, Totalcore: 100, Type: NvidiaGPUDevice, Health: true, Numa: 1},
+	}
+	req := device.ContainerDeviceRequest{Nums: 2, Memreq: 100, Coresreq: 10, Type: NvidiaGPUDevice}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				NumaBind:                             "true",
+				util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String(),
+			},
+		},
+	}
+	fit, _, reason := nv.Fit(devices, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Equal(t, fit, false)
+	assert.Assert(t, !strings.Contains(reason, common.NumaNotFit), "unexpected NumaNotFit in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.ExclusiveDeviceAllocateConflict), "expected ExclusiveDeviceAllocateConflict in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.AllocatedCardsInsufficientRequest), "expected AllocatedCardsInsufficientRequest in reason: %s", reason)
 }

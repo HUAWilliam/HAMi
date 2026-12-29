@@ -211,6 +211,11 @@ type ResourceNames struct {
 	ResourceCountName  string
 	ResourceMemoryName string
 	ResourceCoreName   string
+	// ExtraResourceNames are backend-managed resources that are not advertised
+	// in node allocatable, such as memory percentages and priorities. The
+	// scheduler must not reject a node for lacking them before device fit runs.
+	// An array, as the scoring path calls GetResourceNames for every node.
+	ExtraResourceNames [2]string
 	// MemoryFactor is the scale GenerateResourceRequests applies to the memory
 	// value read off the container spec. Recorded usage is in scaled units, so
 	// the quota manager scales a ResourceQuota memory limit by the same factor
@@ -259,6 +264,12 @@ type PlacedRequestReader interface {
 // CordonAware is implemented by backends that exclude cordoned devices.
 type CordonAware interface {
 	CordonedDevices(annotations map[string]string) map[string]struct{}
+}
+
+// PodDeviceSelector is implemented by backends whose pods can pick devices with
+// annotations, such as the card type or UUID.
+type PodDeviceSelector interface {
+	PodAcceptsDevice(pod *corev1.Pod, dev *DeviceUsage) bool
 }
 
 // CoreMaskAccounting is implemented by backends whose Usedcores values are
@@ -370,6 +381,12 @@ func GetDevices() map[string]Devices {
 }
 
 func DecodeNodeDevices(str string) ([]*DeviceInfo, error) {
+	// An empty annotation reports an empty inventory, not a malformed one.
+	// EncodeNodeDevices writes "" for a node without devices, and device
+	// plugins such as the Hygon one publish "" when the node has no cards.
+	if str == "" {
+		return nil, nil
+	}
 	if !strings.Contains(str, OneContainerMultiDeviceSplitSymbol) {
 		return nil, fmt.Errorf("node annotation missing device separator")
 	}

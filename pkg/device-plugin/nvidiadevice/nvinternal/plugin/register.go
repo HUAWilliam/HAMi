@@ -42,6 +42,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -125,14 +126,22 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		klog.V(3).Info("MIG mode enabled: memory scaling and core scaling are not applied")
 	}
 
+	// Only withdraw a card on a known unusable status. Retry an inconclusive
+	// scan before publishing any part of it, including node capacity.
 	for UUID, dev := range devs {
 		ndev, ret := getHandle(UUID)
 		if ret != nvml.SUCCESS {
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device handle for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml DeviceGetHandleByUUID failed: %v", UUID, ret)
 			continue
 		}
 		idx, ret := ndev.GetIndex()
 		if ret != nvml.SUCCESS {
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device index for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml GetIndex failed: %v", UUID, ret)
 			continue
 		}
@@ -155,11 +164,17 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 				continue
 			}
 		default:
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device memory for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml GetMemoryInfo failed: %v", UUID, ret)
 			continue
 		}
 		Model, ret := ndev.GetName()
 		if ret != nvml.SUCCESS {
+			if !nvidia.IsUnusableGPU(ret) {
+				return nil, fmt.Errorf("get device name for %s: %v", UUID, ret)
+			}
 			klog.Errorf("skipping device uuid=%s: nvml GetName failed: %v", UUID, ret)
 			continue
 		}
@@ -167,6 +182,8 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		if _, _, ret := ndev.GetMigMode(); nvidia.IsUnusableGPU(ret) {
 			klog.Errorf("skipping device uuid=%s: nvml GetMigMode failed: %v", UUID, ret)
 			continue
+		} else if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
+			return nil, fmt.Errorf("get MIG mode for %s: %v", UUID, ret)
 		}
 
 		registeredmem := int64(memoryTotal / 1024 / 1024)
@@ -176,7 +193,7 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		}
 		// when NVIDIA-Tesla P4, the device info is : ID:GPU-e290caca-2f0c-9582-acab-67a142b61ffa,Health:Healthy,Topology:nil,
 		// it is more reasonable to think of healthy as case-insensitive
-		health := strings.EqualFold(dev.Health, "healthy")
+		health := strings.EqualFold(dev.Health, "healthy") && !plugin.remoteUnhealthy[UUID]
 		ok, numa, err := GetNumaNode(ndev)
 		if !ok {
 			klog.ErrorS(err, "failed to get numa information from sysfs", "idx", idx)
@@ -191,6 +208,10 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 			deviceSplitCount = *plugin.schedulerConfig.DeviceSplitCount
 		}
 
+		// The device may have failed since the inventory was copied above.
+		if _, failed := plugin.unhealthy.Load(UUID); failed {
+			health = false
+		}
 		info := &device.DeviceInfo{
 			ID:      UUID,
 			Index:   uint(idx),
@@ -218,7 +239,6 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 				klog.InfoS("skip MIG device with no discovered profile capacity", "id", UUID, "model", Model)
 				continue
 			}
-			plugin.rememberMigCard(UUID, registeredmem, info.MIGProfiles)
 			info.Count = 0
 			for _, profile := range info.MIGProfiles {
 				if int64(profile.InstanceCount) > info.Count {
@@ -228,6 +248,12 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 		}
 		res = append(res, info)
 		klog.V(3).Infof("Registered device id=%v, memory=%vMB, type=%v, numa=%v, health=%v", idx, registeredmem, Model, numa, health)
+	}
+	// Only a complete scan replaces the profiles Allocate checks against.
+	if isMigMode {
+		for _, info := range res {
+			plugin.rememberMigCard(info.ID, info.Devmem, info.MIGProfiles)
+		}
 	}
 	// devs is a map, so sort the result. RegisterInAnnotation compares the
 	// encoded list with deviceCache to decide whether to patch the node.
@@ -239,6 +265,10 @@ func (plugin *NvidiaDevicePlugin) getAPIDevices() (*[]*device.DeviceInfo, error)
 
 func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model string) []device.MigProfile {
 	out := make([]device.MigProfile, 0)
+	var lib nvml.Interface
+	if plugin.migMgr != nil {
+		lib = plugin.migMgr.nvmllib
+	}
 	var fullGPUMultiprocessors uint32
 	for _, profileID := range profileNameToGIProfileID {
 		profileInfo, ret := dev.GetGpuInstanceProfileInfo(profileID)
@@ -251,6 +281,14 @@ func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model str
 			continue
 		}
 		klog.InfoS("discovering MIG profile capabilities", "model", model, "profiles", allowed.Profiles)
+		// Two allowlist names with one slice key select one NVML profile. It is
+		// registered once under the NVML name, or under each allowlist name
+		// when the NVML name cannot be used.
+		type discoveredProfile struct {
+			id   int
+			name string
+		}
+		discovered := make(map[discoveredProfile]bool)
 		for _, profileName := range allowed.Profiles {
 			profileID, ok := profileNameToGIProfileID[profileSliceKey(profileName)]
 			if !ok {
@@ -266,8 +304,12 @@ func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model str
 				klog.InfoS("skip MIG profile placement discovery", "profile", profileName, "step", "possible-placements", "err", nvml.ErrorString(ret))
 				continue
 			}
+			key := discoveredProfile{id: profileID, name: migProfileName(lib, dev, model, profileID, profileName)}
+			if discovered[key] {
+				continue
+			}
 			profile := device.MigProfile{
-				Name: profileName, MemoryMB: int64(profileInfo.MemorySizeMB),
+				Name: key.name, MemoryMB: int64(profileInfo.MemorySizeMB),
 				SliceCount: profileInfo.SliceCount, InstanceCount: profileInfo.InstanceCount,
 			}
 			if fullGPUMultiprocessors > 0 {
@@ -276,12 +318,63 @@ func (plugin *NvidiaDevicePlugin) discoverMigProfiles(dev nvml.Device, model str
 			for _, placement := range placements {
 				profile.Placements = append(profile.Placements, device.MigPlacement{Start: placement.Start, Size: placement.Size})
 			}
+			discovered[key] = true
 			out = append(out, profile)
 		}
 		break
 	}
 	klog.InfoS("discovered MIG profile capabilities", "model", model, "profiles", out)
 	return out
+}
+
+// gpuInstanceProfileInfoV2 is a variable because the V2 handler calls the
+// driver directly, so a mock device cannot answer it.
+var gpuInstanceProfileInfoV2 = func(dev nvml.Device, profileID int) (nvml.GpuInstanceProfileInfo_v2, nvml.Return) {
+	return dev.GetGpuInstanceProfileInfoV(profileID).V2()
+}
+
+// nvmlMigProfileName returns the name NVML gives a GPU instance profile, without the "MIG " prefix.
+func nvmlMigProfileName(lib nvml.Interface, dev nvml.Device, profileID int) (string, bool) {
+	// Calling a symbol the driver lacks crashes instead of returning an error.
+	if lib == nil || lib.Extensions().LookupSymbol("nvmlDeviceGetGpuInstanceProfileInfoV") != nil {
+		return "", false
+	}
+	info, ret := gpuInstanceProfileInfoV2(dev, profileID)
+	if ret != nvml.SUCCESS {
+		return "", false
+	}
+	name := strings.TrimPrefix(int8Slice(info.Name[:]).String(), "MIG ")
+	return name, name != ""
+}
+
+// reportedMigProfileNames holds the model and allowlist name pairs already
+// warned about, because registration repeats.
+var reportedMigProfileNames sync.Map
+
+// migProfileName prefers the profile name NVML reports and falls back to the allowlist name.
+func migProfileName(lib nvml.Interface, dev nvml.Device, model string, profileID int, allowlistName string) string {
+	name, ok := nvmlMigProfileName(lib, dev, profileID)
+	if !ok || profileSliceKey(name) != profileSliceKey(allowlistName) {
+		return allowlistName
+	}
+	if name != allowlistName {
+		// Warn once per model and allowlist name.
+		if _, reported := reportedMigProfileNames.LoadOrStore(model+"/"+allowlistName, struct{}{}); !reported {
+			klog.Warningf("MIG profile %q in migProfileAllowlist is matched by slice count to the profile NVML calls %q on %s; the NVML name is registered", allowlistName, name, model)
+		}
+	}
+	return name
+}
+
+func nodeCapacityMatches(node *corev1.Node, resources corev1.ResourceList) bool {
+	for name, want := range resources {
+		for _, reported := range []corev1.ResourceList{node.Status.Capacity, node.Status.Allocatable} {
+			if got, ok := reported[name]; !ok || got.Cmp(want) != 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // RegisterInAnnotation scans devices and patches node annotations.
@@ -324,9 +417,11 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 			corev1.ResourceName(memName):  *resource.NewQuantity(totalMemory, resource.DecimalSI),
 			corev1.ResourceName(coreName): *resource.NewQuantity(totalCores, resource.DecimalSI),
 		}
-		klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
-		if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
-			klog.Errorf("failed to patch node status capacity: %v", patchErr)
+		if !nodeCapacityMatches(node, resList) {
+			klog.Infof("Updating node status capacity with memory/core resources: %v", resList)
+			if patchErr := util.PatchNodeStatusCapacityWithContext(plugin.operationContext(), node, resList); patchErr != nil {
+				klog.Errorf("failed to patch node status capacity: %v", patchErr)
+			}
 		}
 	}
 
@@ -352,7 +447,11 @@ func (plugin *NvidiaDevicePlugin) RegisterInAnnotation() (bool, error) {
 	}
 
 	var data []byte
-	if topologyEnabled {
+	if topologyEnabled && len(*devices) == 0 {
+		// NVML topology discovery fails when the last GPU is lost. Publish
+		// the empty inventory and clear its scores in the same patch.
+		data = []byte("[]")
+	} else if topologyEnabled {
 		gpuScore, hasAsymmetry, err := plugin.topologyScore(device.GetDevicesUUIDList(*devices))
 		if err != nil {
 			klog.ErrorS(err, "calculate gpu topo score error")
@@ -420,7 +519,7 @@ func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackD
 			case <-ctx.Done():
 				return
 			}
-			if !waitForRegistration(ctx, successSleepInterval) {
+			if !plugin.waitForRegistration(ctx, successSleepInterval) {
 				return
 			}
 			continue
@@ -428,7 +527,7 @@ func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackD
 		changed, err := plugin.RegisterInAnnotation()
 		if err != nil {
 			klog.Errorf("Failed to register annotation: %v. Retrying in %v...", err, errorSleepInterval)
-			if !waitForRegistration(ctx, errorSleepInterval) {
+			if !plugin.waitForRegistration(ctx, errorSleepInterval) {
 				return
 			}
 		} else {
@@ -437,7 +536,7 @@ func (plugin *NvidiaDevicePlugin) WatchAndRegister(disableNVML <-chan bool, ackD
 			} else {
 				klog.V(3).Infof("No device changes detected. Next check in %v...", successSleepInterval)
 			}
-			if !waitForRegistration(ctx, successSleepInterval) {
+			if !plugin.waitForRegistration(ctx, successSleepInterval) {
 				return
 			}
 		}
@@ -459,13 +558,24 @@ func (plugin *NvidiaDevicePlugin) topologyScore(available []string) (nvidia.List
 	return calculateGPUScore(available)
 }
 
-func waitForRegistration(ctx context.Context, interval time.Duration) bool {
+func (plugin *NvidiaDevicePlugin) waitForRegistration(ctx context.Context, interval time.Duration) bool {
+	health := plugin.health
+	if plugin.operatingMode != nvidia.RemoteMode {
+		health = nil // ListAndWatch owns this channel for local devices.
+	}
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case d := <-health:
+			if !plugin.remoteUnhealthy[d.ID] {
+				plugin.remoteUnhealthy[d.ID] = true
+				return true
+			}
+		}
 	}
 }

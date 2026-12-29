@@ -18,6 +18,7 @@ package device
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,13 +52,19 @@ type QuotaManager struct {
 	// count the pods it matches: namespace -> pod -> usage.
 	podUsages map[string]map[string]*podUsage
 	mutex     sync.RWMutex
-	// hypothetical maps a simulated Pod to the usage its gang has booked so
-	// far. hypoN keeps the lookup off the live scheduling path.
+	// hypothetical maps a simulated Pod to its quota adjustments.
+	// hypoN keeps the lookup off the live scheduling path.
 	hypothetical sync.Map
 	hypoN        atomic.Int32
+	// containerSlots maps a Pod being refitted to the container index its
+	// candidate devices occupy in allocated, so PodQuotaUsage evaluates
+	// CollapseInitContainerUsage at the container's real position rather than
+	// appending it as an app container.
+	containerSlots sync.Map
+	slotN          atomic.Int32
 }
 
-// HypotheticalUsage is the quota one gang simulation has booked. Only the Pods
+// HypotheticalUsage tracks quota changes in one simulation. Only the Pods
 // it was opened for see it, so a concurrent admission keeps reading live usage.
 type HypotheticalUsage struct {
 	quota  *QuotaManager
@@ -107,6 +114,38 @@ func FitPodQuota(pod *corev1.Pod, allocated *PodDevices, devType string, tentati
 	return GetLocalCache().FitQuotaForPod(pod, mem, core, devType)
 }
 
+// WithQuotaContainerSlot associates pod with containerIndex while Fit evaluates
+// candidate devices for that container inside an existing PodDevices layout.
+// Callers must pass a private *corev1.Pod pointer and invoke the returned
+// cleanup function when the fit finishes.
+func WithQuotaContainerSlot(pod *corev1.Pod, containerIndex int) func() {
+	if pod == nil || containerIndex < 0 {
+		return func() {}
+	}
+	q := GetLocalCache()
+	q.slotN.Add(1)
+	q.containerSlots.Store(pod, containerIndex)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			q.containerSlots.Delete(pod)
+			q.slotN.Add(-1)
+		})
+	}
+}
+
+func (q *QuotaManager) containerSlotFor(pod *corev1.Pod) (int, bool) {
+	if q.slotN.Load() == 0 || pod == nil {
+		return 0, false
+	}
+	value, ok := q.containerSlots.Load(pod)
+	if !ok {
+		return 0, false
+	}
+	idx, ok := value.(int)
+	return idx, ok
+}
+
 // PodQuotaUsage returns the memory and cores of devType that the pod would
 // use if the current container got the tentative devices plus the candidates.
 // It is the usage FitPodQuota checks, for backends that check only part of it.
@@ -120,7 +159,18 @@ func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tenta
 	}
 	cur := append(ContainerDevices{}, tentative...)
 	cur = append(cur, candidates...)
-	hypo[devType] = append(hypo[devType], cur)
+	if slot, ok := GetLocalCache().containerSlotFor(pod); ok {
+		single := hypo[devType]
+		if slot >= len(single) {
+			padded := make(PodSingleDevice, slot+1)
+			copy(padded, single)
+			single = padded
+		}
+		single[slot] = cur
+		hypo[devType] = single
+	} else {
+		hypo[devType] = append(hypo[devType], cur)
+	}
 
 	for _, ctrDevs := range CollapseInitContainerUsage(pod, hypo)[devType] {
 		for _, val := range ctrDevs {
@@ -131,9 +181,28 @@ func PodQuotaUsage(pod *corev1.Pod, allocated *PodDevices, devType string, tenta
 	return mem, core
 }
 
+// QuotaExceeded describes the ResourceQuota blocking admission.
+type QuotaExceeded struct {
+	Name, Resource string
+	Used, Limit    int64
+}
+
+// BlockingQuotaForPod returns the first failed quota check, or nil if the pod fits.
+func (q *QuotaManager) BlockingQuotaForPod(pod *corev1.Pod, memreq, coresreq int64, deviceName string) *QuotaExceeded {
+	var blocked QuotaExceeded
+	if q.fitQuotaForPod(pod, memreq, coresreq, deviceName, &blocked) {
+		return nil
+	}
+	return &blocked
+}
+
 // FitQuotaForPod checks a request of pod against the quotas without scopes of
 // its namespace and against the quotas with scopes that match the pod.
 func (q *QuotaManager) FitQuotaForPod(pod *corev1.Pod, memreq int64, coresreq int64, deviceName string) bool {
+	return q.fitQuotaForPod(pod, memreq, coresreq, deviceName, nil)
+}
+
+func (q *QuotaManager) fitQuotaForPod(pod *corev1.Pod, memreq, coresreq int64, deviceName string, blocked *QuotaExceeded) bool {
 	devs, ok := GetDevices()[deviceName]
 	if !ok {
 		return true
@@ -141,16 +210,32 @@ func (q *QuotaManager) FitQuotaForPod(pod *corev1.Pod, memreq int64, coresreq in
 	resourceNames := devs.GetResourceNames()
 	q.mutex.RLock()
 	defer q.mutex.RUnlock()
-	return q.fitQuotaLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq) &&
-		q.fitScopedLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq)
+	return q.fitQuotaLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq, blocked) &&
+		q.fitScopedLocked(pod, resourceNames.ResourceMemoryName, resourceNames.ResourceCoreName, memreq, coresreq, blocked)
+}
+
+// The effective namespace limit is the minimum across unscoped objects.
+// Resolve its owner only for a webhook denial, breaking ties by name.
+func (q *QuotaManager) describeLimitLocked(namespace, resource string, quota *Quota, blocked *QuotaExceeded) {
+	*blocked = QuotaExceeded{Resource: resource, Used: quota.Used, Limit: quota.Limit}
+	for name, limits := range q.objectLimits[namespace] {
+		if limit, ok := limits[resource]; ok && limit == quota.Limit && (blocked.Name == "" || name < blocked.Name) {
+			blocked.Name = name
+		}
+	}
 }
 
 // fitQuotaLocked requires q.mutex to be held for reading.
-func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreResourceName string, memreq, coresreq int64) bool {
+func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreResourceName string, memreq, coresreq int64, blocked *QuotaExceeded) bool {
 	dq := q.Quotas[pod.Namespace]
 	if dq == nil {
 		return true
 	}
+	// Usage can already be over the core limit, for example after the limit is
+	// lowered. A pod that asks for no cores adds nothing to it. Read this before
+	// simulated usage is added below. Memory is always checked, because a request
+	// of 0 can stand for a whole card whose size is not known yet.
+	wantsCores := coresreq > 0
 	hypo := q.hypotheticalFor(pod)
 	memreq += hypo.used(pod.Namespace, memResourceName)
 	coresreq += hypo.used(pod.Namespace, coreResourceName)
@@ -159,12 +244,18 @@ func (q *QuotaManager) fitQuotaLocked(pod *corev1.Pod, memResourceName, coreReso
 		klog.V(4).InfoS("resourceMem quota judging", "quota limit", memQuota.Limit, "used", memQuota.Used, "alloc", memreq)
 		if memQuota.LimitSet && memQuota.Used+memreq > memQuota.Limit {
 			klog.V(4).InfoS("resourceMem quota not fitted", "limit", memQuota.Limit, "used", memQuota.Used, "alloc", memreq)
+			if blocked != nil {
+				q.describeLimitLocked(pod.Namespace, memResourceName, memQuota, blocked)
+			}
 			return false
 		}
 	}
 	coreQuota, ok := (*dq)[coreResourceName]
-	if ok && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
+	if ok && wantsCores && coreQuota.LimitSet && coreQuota.Used+coresreq > coreQuota.Limit {
 		klog.V(4).InfoS("resourceCores quota not fitted", "limit", coreQuota.Limit, "used", coreQuota.Used, "alloc", coresreq)
+		if blocked != nil {
+			q.describeLimitLocked(pod.Namespace, coreResourceName, coreQuota, blocked)
+		}
 		return false
 	}
 	return true
@@ -200,6 +291,30 @@ func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 	if len(usage) == 0 {
 		return
 	}
+	h.record(pod, scopesOf(pod), usage)
+}
+
+// Exclude removes a victim's recorded charge once from this simulation.
+// Use the scopes and amounts actually charged, not the victim's requests.
+func (h *HypotheticalUsage) Exclude(pod *corev1.Pod) {
+	key := podKey(pod)
+	if h.usages[pod.Namespace][key] != nil {
+		return
+	}
+	h.quota.mutex.RLock()
+	defer h.quota.mutex.RUnlock()
+	entry := h.quota.podUsages[pod.Namespace][key]
+	if entry == nil {
+		return
+	}
+	delta := make(map[string]int64, len(entry.usage))
+	for name, used := range entry.usage {
+		delta[name] = -used
+	}
+	h.record(pod, entry.scopes, delta)
+}
+
+func (h *HypotheticalUsage) record(pod *corev1.Pod, scopes podScopes, usage map[string]int64) {
 	if h.nsUsed[pod.Namespace] == nil {
 		h.nsUsed[pod.Namespace] = make(map[string]int64, len(usage))
 		h.usages[pod.Namespace] = make(map[string]*podUsage)
@@ -207,7 +322,7 @@ func (h *HypotheticalUsage) Add(pod *corev1.Pod, dev PodDevices) {
 	for name, val := range usage {
 		h.nsUsed[pod.Namespace][name] += val
 	}
-	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopesOf(pod), usage: usage}
+	h.usages[pod.Namespace][podKey(pod)] = &podUsage{scopes: scopes, usage: usage}
 }
 
 func (h *HypotheticalUsage) used(ns, res string) int64 {
@@ -331,8 +446,29 @@ func (q *QuotaManager) rmUsageLocked(namespace string, usage map[string]int64) {
 				qInfo.Used = 0
 			}
 		}
+		q.pruneLocked(namespace, idx)
 	}
 }
+
+// pruneLocked drops the entry of resourceName in namespace once nothing uses
+// it and no ResourceQuota limits it, and the namespace once it has no entries
+// left. fitQuotaLocked reads a missing entry the same way, but every namespace
+// that ever ran a device pod gets one, so keeping them would grow Quotas and
+// the quota metrics until the scheduler restarts. It requires q.mutex to be
+// held.
+func (q *QuotaManager) pruneLocked(namespace, resourceName string) {
+	dp := q.Quotas[namespace]
+	if dp == nil {
+		return
+	}
+	if quotaInfo, ok := (*dp)[resourceName]; ok && (quotaInfo == nil || (quotaInfo.Used == 0 && !quotaInfo.LimitSet)) {
+		delete(*dp, resourceName)
+	}
+	if len(*dp) == 0 {
+		delete(q.Quotas, namespace)
+	}
+}
+
 func (q *QuotaManager) ReplaceUsage(pod *corev1.Pod, oldDevices, newDevices PodDevices) {
 	oldUsage := countPodDevices(oldDevices)
 	newUsage := countPodDevices(newDevices)
@@ -457,6 +593,7 @@ func (q *QuotaManager) recalcLimitLocked(namespace, resourceName string) {
 	} else {
 		quotaInfo.Limit = 0
 		quotaInfo.LimitSet = false
+		q.pruneLocked(namespace, resourceName)
 	}
 }
 
@@ -598,6 +735,46 @@ func managedQuotaName(idx corev1.ResourceName) (string, bool) {
 		return "", false
 	}
 	return dn, true
+}
+
+// UnenforcedLimit is a "limits." key of a ResourceQuota that limits nothing.
+type UnenforcedLimit struct {
+	// Resource is the key without its "limits." prefix.
+	Resource string
+	// Count is set for the device count resource of a backend, which Kubernetes
+	// enforces under the "requests." prefix.
+	Count bool
+}
+
+// UnenforcedLimits returns the "limits." keys of quota, sorted by name, that
+// share a domain such as nvidia.com with a device backend but that HAMi does
+// not enforce. Kubernetes counts extended resources only under "requests.", so
+// it does not enforce them either.
+func UnenforcedLimits(quota *corev1.ResourceQuota) []UnenforcedLimit {
+	var unenforced []UnenforcedLimit
+	for key := range quota.Spec.Hard {
+		name, ok := strings.CutPrefix(key.String(), "limits.")
+		if !ok || IsManagedQuota(name) {
+			continue
+		}
+		domain, _, ok := strings.Cut(name, "/")
+		if !ok {
+			continue
+		}
+		known, count := false, false
+		for _, dev := range GetDevices() {
+			names := dev.GetResourceNames()
+			for _, res := range []string{names.ResourceCountName, names.ResourceMemoryName, names.ResourceCoreName} {
+				known = known || strings.HasPrefix(res, domain+"/")
+			}
+			count = count || names.ResourceCountName == name
+		}
+		if known {
+			unenforced = append(unenforced, UnenforcedLimit{Resource: name, Count: count})
+		}
+	}
+	slices.SortFunc(unenforced, func(a, b UnenforcedLimit) int { return strings.Compare(a.Resource, b.Resource) })
+	return unenforced
 }
 
 // logQuotasLocked requires q.mutex to be held.

@@ -167,9 +167,15 @@ type NvidiaDevicePlugin struct {
 
 	imexChannels imex.Channels
 
+	unhealthy sync.Map // device IDs reported unhealthy by ListAndWatch
+
 	server *grpc.Server
 	health chan *rm.Device
 	stop   chan any
+
+	// Only the registration worker owns this set. Remote mode has no
+	// kubelet ListAndWatch stream to consume device health events.
+	remoteUnhealthy map[string]bool
 }
 
 func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels map[string]string) (string, error) {
@@ -184,6 +190,8 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		return "", err
 	}
 	klog.Infof("Device Plugin Configs: %v", fmt.Sprintf("%v", deviceConfigs))
+	var filterDevice *nvidia.FilterDevice
+	preferredAllocation := false
 	for _, val := range selectNodeConfigs(deviceConfigs.Nodeconfig, os.Getenv(util.NodeNameEnvName), nodeLabels) {
 		if val.Name != "" {
 			klog.Infof("Reading config from file %s", val.Name)
@@ -205,14 +213,14 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 			return "", err
 		}
 		if val.FilterDevice != nil && (len(val.FilterDevice.UUID) > 0 || len(val.FilterDevice.Index) > 0) {
-			nvidia.DevicePluginFilterDevice = val.FilterDevice
+			filterDevice = val.FilterDevice
 		}
 		if len(val.OperatingMode) > 0 {
 			mode = val.OperatingMode
 		}
 		// Only an entry that sets the field changes it, so a later selector cannot clear an earlier true.
 		if val.EnableGetPreferredAllocation != nil {
-			enableGetPreferredAllocation = *val.EnableGetPreferredAllocation
+			preferredAllocation = *val.EnableGetPreferredAllocation
 		}
 		klog.Infof("FilterDevice: %v", val.FilterDevice)
 	}
@@ -220,6 +228,8 @@ func readFromConfigFile(sConfig *nvidia.NvidiaConfig, path string, nodeLabels ma
 		return "", fmt.Errorf("unknown operatingmode %q (want %s, %s, %s, or %s)",
 			mode, nvidia.HamiCoreMode, nvidia.MigMode, nvidia.RemoteMode, nvidia.CgroupMode)
 	}
+	nvidia.DevicePluginFilterDevice = filterDevice
+	enableGetPreferredAllocation = preferredAllocation
 	return mode, nil
 }
 
@@ -476,6 +486,8 @@ func (plugin *NvidiaDevicePlugin) initialize() {
 }
 
 func (plugin *NvidiaDevicePlugin) cleanup() {
+	// stopLocked has drained the RPC handlers and workers for this run.
+	plugin.unhealthy.Clear()
 	plugin.server = nil
 	plugin.health = nil
 	plugin.stop = nil
@@ -485,9 +497,32 @@ func (plugin *NvidiaDevicePlugin) cleanup() {
 	plugin.ackDisableWatchAndRegister = nil
 }
 
-// Devices returns the full set of devices associated with the plugin.
+// Devices overlays health updates without mutating the resource manager's
+// devices, which registration and kubelet can read concurrently.
 func (plugin *NvidiaDevicePlugin) Devices() rm.Devices {
-	return plugin.rm.Devices()
+	inventory := plugin.rm.Devices()
+	devices := make(rm.Devices, len(inventory))
+	for id, d := range inventory {
+		// MIG responses expose the embedded Device directly, and MPS can
+		// override its health. Paths and topology are read-only here.
+		snapshot := *d
+		if _, unhealthy := plugin.unhealthy.Load(id); unhealthy {
+			snapshot.Health = kubeletdevicepluginv1beta1.Unhealthy
+		}
+		devices[id] = &snapshot
+	}
+	return devices
+}
+
+func (plugin *NvidiaDevicePlugin) startHealthChecks() {
+	plugin.workers.Add(1)
+	go func() {
+		defer plugin.workers.Done()
+		err := plugin.rm.CheckHealth(plugin.stop, plugin.health, plugin.disableHealthChecks, plugin.ackDisableHealthChecks)
+		if err != nil {
+			klog.Infof("Failed to start health check: %v; continuing with health checks disabled", err)
+		}
+	}()
 }
 
 // Start starts the gRPC server, registers the device plugin with the Kubelet,and starts the device healthchecks.
@@ -518,6 +553,8 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 		// serving its cards over the network has anything to do with.
 		klog.InfoS("remote mode: publishing GPUs for lupine, not advertising them to kubelet",
 			"node", util.NodeName)
+		plugin.remoteUnhealthy = make(map[string]bool)
+		plugin.startHealthChecks()
 		plugin.workers.Add(1)
 		go func() {
 			defer plugin.workers.Done()
@@ -581,14 +618,7 @@ func (plugin *NvidiaDevicePlugin) Start(kubeletSocket string) (resultErr error) 
 	}
 	klog.Infof("Registered device plugin for '%s' with Kubelet", plugin.rm.Resource())
 
-	plugin.workers.Add(1)
-	go func() {
-		defer plugin.workers.Done()
-		err := plugin.rm.CheckHealth(plugin.stop, plugin.health, plugin.disableHealthChecks, plugin.ackDisableHealthChecks)
-		if err != nil {
-			klog.Infof("Failed to start health check: %v; continuing with health checks disabled", err)
-		}
-	}()
+	plugin.startHealthChecks()
 
 	plugin.workers.Add(1)
 	go func() {
@@ -852,6 +882,38 @@ func (plugin *NvidiaDevicePlugin) prepareMigAllocationsLocked() error {
 		return err
 	}
 	return plugin.primeMigManagerFromPods(pods)
+}
+
+// releaseRenamedMigAllocationsLocked marks an instance idle when pod reserves
+// its placement under another name of the same profile and the API server shows
+// no live Pod holding the old name. The caller holds applyMutex.
+func (plugin *NvidiaDevicePlugin) releaseRenamedMigAllocationsLocked(pod *corev1.Pod) error {
+	if !plugin.migPrimed {
+		// Cached recovery could adopt the old name again from a stale Pod.
+		return nil
+	}
+	reserved, err := plugin.activeMigAllocationKeys([]*corev1.Pod{pod})
+	if err != nil {
+		return err
+	}
+	renamed := plugin.migMgr.renamedActiveAllocations(reserved)
+	if len(renamed) == 0 {
+		return nil
+	}
+	pods, err := plugin.listLiveNodePodSnapshot()
+	if err != nil {
+		return err
+	}
+	active, err := plugin.activeMigAllocationKeys(pods)
+	if err != nil {
+		return err
+	}
+	for uuid, key := range renamed {
+		if _, held := active[key]; !held {
+			plugin.migMgr.MarkIdle(uuid)
+		}
+	}
+	return nil
 }
 
 // listLiveNodePodSnapshot confirms Pod state for destructive MIG operations.
@@ -1271,7 +1333,7 @@ func (plugin *NvidiaDevicePlugin) ListAndWatch(e *kubeletdevicepluginv1beta1.Emp
 			}
 		case d := <-plugin.health:
 			// FIXME: there is no way to recover from the Unhealthy state.
-			d.Health = kubeletdevicepluginv1beta1.Unhealthy
+			plugin.unhealthy.Store(d.ID, struct{}{})
 			klog.Infof("'%s' device marked unhealthy: %s", plugin.rm.Resource(), d.ID)
 			if err := send(false); err != nil {
 				klog.Errorf("Failed to send health-update ListAndWatch response: %v", err)
@@ -1540,6 +1602,10 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 		if err := plugin.prepareMigAllocationsLocked(); err != nil {
 			PodAllocationFailed(nodename, current, NodeLockNvidia)
 			return nil, fmt.Errorf("recover MIG allocations before allocation: %w", err)
+		}
+		if err := plugin.releaseRenamedMigAllocationsLocked(current); err != nil {
+			// The old name stays active, so EnsureAllocation refuses the placement.
+			klog.ErrorS(err, "failed to confirm the release of renamed MIG allocations", "pod", klog.KObj(current))
 		}
 		plugin.migMgr.mu.Lock()
 		before := make(map[string]migInstanceState, len(plugin.migMgr.byAllocationMigUUID))

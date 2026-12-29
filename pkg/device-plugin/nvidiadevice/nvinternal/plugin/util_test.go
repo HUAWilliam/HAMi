@@ -442,7 +442,7 @@ func TestValidateMigAllocation(t *testing.T) {
 	const uuid = "GPU-1"
 	registered := []device.MigProfile{
 		{Name: "1g.10gb", MemoryMB: 9984},
-		{Name: "3g.40gb", MemoryMB: 40448},
+		{Name: "3g.40gb", MemoryMB: 40448, Placements: []device.MigPlacement{{Start: 0, Size: 4}}},
 	}
 	placement := device.MigPlacement{Start: 0, Size: 1}
 	gpu := func(mem string) corev1.ResourceList {
@@ -490,6 +490,17 @@ func TestValidateMigAllocation(t *testing.T) {
 			limits:      corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1"), "nvidia.com/gpumem-percentage": resource.MustParse("50")},
 			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.10gb", Placement: placement}},
 			wantErr:     "requests 20480 MB",
+		},
+		{
+			name:        "whole card on the full profile",
+			limits:      corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "3g.40gb", Placement: placement}},
+		},
+		{
+			name:        "whole card on a smaller profile",
+			limits:      corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+			allocations: []nvidia.MigAllocation{{ContainerIndex: 1, GPUUUID: uuid, Profile: "1g.10gb", Placement: placement}},
+			wantErr:     "requests 40448 MB",
 		},
 		{
 			name:        "memory scaling does not apply to a MIG card",
@@ -756,7 +767,8 @@ func TestChartMigAllowlistMatchesNVMLNames(t *testing.T) {
 		"NVIDIA A30":                    "4g.24gb",
 		"NVIDIA A800 40GB Active":       "7g.40gb",
 		"NVIDIA A800-SXM4-40GB":         "7g.40gb",
-		"NVIDIA A800 80GB PCIe":         "7g.79gb",
+		"NVIDIA A800 80GB PCIe":         "7g.80gb",
+		"NVIDIA A100-SXM4-80GB":         "7g.80gb",
 		"NVIDIA H100 NVL":               "7g.94gb",
 		"NVIDIA H100":                   "7g.94gb",
 		"NVIDIA H100 80GB HBM3":         "7g.80gb",

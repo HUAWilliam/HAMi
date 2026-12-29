@@ -274,6 +274,20 @@ func Test_loadCache(t *testing.T) {
 		defer func() { _ = syscall.Munmap(usage.data) }()
 	})
 
+	t.Run("v1.3 cache file exposes limit refusals", func(t *testing.T) {
+		dir := t.TempDir()
+		writeCacheFile(t, dir, "x.cache", headerBytes(v1CacheFileSize+8+16*8+1, SharedRegionMagicFlag, 1, 3))
+
+		usage, err := loadCache(dir)
+		assert.NilError(t, err)
+		defer func() { _ = syscall.Munmap(usage.data) }()
+		spec, ok := usage.Info.(v1.Spec)
+		assert.Assert(t, ok)
+		refusals, ok := spec.DeviceMemoryLimitRefusals(0)
+		assert.Assert(t, ok)
+		assert.Equal(t, refusals, uint64(0))
+	})
+
 	t.Run("empty directory", func(t *testing.T) {
 		usage, err := loadCache(t.TempDir())
 		assert.NilError(t, err)
@@ -923,6 +937,7 @@ func TestOnLupineServerLookupFailureKeepsPreviousAnswer(t *testing.T) {
 
 	status = http.StatusInternalServerError
 	l.lupineAt = time.Now().Add(-lupineServerLookupTTL - time.Second)
+	l.node.readAt, l.node.started = l.lupineAt, l.lupineAt
 	if !l.OnLupineServer(context.Background()) {
 		t.Fatal("lookup failure dropped a known lupine server")
 	}
@@ -930,6 +945,7 @@ func TestOnLupineServerLookupFailureKeepsPreviousAnswer(t *testing.T) {
 	labels = nil
 	status = http.StatusOK
 	l.lupineAt = time.Now().Add(-lupineServerLookupTTL - time.Second)
+	l.node.readAt, l.node.started = l.lupineAt, l.lupineAt
 	if l.OnLupineServer(context.Background()) {
 		t.Fatal("removing the label did not resume collection")
 	}

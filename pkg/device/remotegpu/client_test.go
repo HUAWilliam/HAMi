@@ -60,6 +60,42 @@ func envValue(ctr *corev1.Container, name string) string {
 	return ""
 }
 
+func TestZeroRemoteGPUDoesNotInjectClient(t *testing.T) {
+	oldCount, oldImage := RemoteGPUResourceCount, RemoteGPUClientImage
+	t.Cleanup(func() { RemoteGPUResourceCount, RemoteGPUClientImage = oldCount, oldImage })
+	RemoteGPUResourceCount, RemoteGPUClientImage = "nvidia.com/remote-gpu", "lupine-client:test"
+	dev := &RemoteGPUDevices{}
+	for _, mixed := range []bool{false, true} {
+		cpu := remoteClientContainer("preprocess")
+		cpu.Resources.Limits[corev1.ResourceName(RemoteGPUResourceCount)] = resource.MustParse("0")
+		cpu.Env = []corev1.EnvVar{{Name: "CUDA_VISIBLE_DEVICES", Value: "-1"}}
+		pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: []corev1.Container{*cpu.DeepCopy()}}}
+		if mixed {
+			pod.Spec.Containers = []corev1.Container{remoteClientContainer("train")}
+		} else {
+			pod.Spec.Containers = []corev1.Container{{Name: "train"}}
+		}
+		found, err := dev.MutateAdmission(&pod.Spec.InitContainers[0], pod)
+		if err != nil || !found {
+			t.Fatalf("explicit zero must still be recognized: found=%v err=%v", found, err)
+		}
+		if _, err := dev.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
+			t.Fatal(err)
+		}
+		FinalizeAdmission(pod)
+		if !reflect.DeepEqual(pod.Spec.InitContainers[len(pod.Spec.InitContainers)-1], cpu) {
+			t.Errorf("mixed=%v: zero-count init container was changed", mixed)
+		}
+		if mixed {
+			if len(pod.Spec.InitContainers) != 2 || pod.Spec.InitContainers[0].Name != clientVolumeName || envOf(&pod.Spec.Containers[0], lupineServerEnv) == nil {
+				t.Fatal("missing delivery for the GPU workload")
+			}
+		} else if len(pod.Spec.Volumes) != 0 || len(pod.Spec.InitContainers) != 1 || pod.Labels[RemoteGPUPodLabel] != "" {
+			t.Error("zero-only pod received RemoteGPU delivery or labeling")
+		}
+	}
+}
+
 func TestClientDeliverySharedAndIdempotent(t *testing.T) {
 	d := clientTestDevice(t)
 	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{remoteClientContainer("a"), remoteClientContainer("b"), {Name: "sidecar"}}}}
@@ -542,5 +578,58 @@ func TestClientDeliveryReadmissionWithEmptyArguments(t *testing.T) {
 	pod.Spec.InitContainers[0].Args = []string{}
 	if _, err := d.MutateAdmission(&pod.Spec.Containers[0], pod); err != nil {
 		t.Fatalf("readmission with empty arguments failed: %v", err)
+	}
+}
+
+func TestRemoteGPUOverridesDuplicateClientEnv(t *testing.T) {
+	oldCount, oldImage := RemoteGPUResourceCount, RemoteGPUClientImage
+	t.Cleanup(func() { RemoteGPUResourceCount, RemoteGPUClientImage = oldCount, oldImage })
+	RemoteGPUResourceCount, RemoteGPUClientImage = "nvidia.com/remote-gpu", "lupine-client:test"
+	dev := &RemoteGPUDevices{}
+	ctr := remoteClientContainer("train")
+	// A chart's extraEnv can repeat values supplied by its defaults.
+	ctr.Env = []corev1.EnvVar{
+		{Name: lupineServerEnv, Value: "default:14833"},
+		{Name: visibleDevicesEnv, Value: "0"},
+		{Name: "NVIDIA_VISIBLE_DEVICES", Value: "none"},
+		{Name: "JOB", Value: "train"},
+		{Name: lupineServerEnv, Value: "old:14833"},
+		{Name: visibleDevicesEnv, Value: "1"},
+		{Name: "NVIDIA_VISIBLE_DEVICES", Value: "all"},
+	}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{ctr}}}
+	c := &pod.Spec.Containers[0]
+	wantOrder := []string{
+		lupineServerEnv, visibleDevicesEnv, "NVIDIA_VISIBLE_DEVICES", "JOB",
+		"LUPINE_LIB", "LUPINE_LIBCUDA", remotePodUIDEnv, lupineWorkloadIDEnv,
+	}
+	for pass := range 2 {
+		if _, err := dev.MutateAdmission(c, pod); err != nil {
+			t.Fatal(err)
+		}
+		FinalizeAdmission(pod)
+		var gotOrder []string
+		for _, env := range c.Env {
+			gotOrder = append(gotOrder, env.Name)
+		}
+		if !reflect.DeepEqual(gotOrder, wantOrder) {
+			t.Errorf("admission pass %d: env order = %v, want %v", pass+1, gotOrder, wantOrder)
+		}
+	}
+	// Kubelet processes env in order, so the last occurrence wins.
+	effective := map[string]corev1.EnvVar{}
+	counts := map[string]int{}
+	for _, e := range c.Env {
+		effective[e.Name] = e
+		counts[e.Name]++
+	}
+	for name, key := range map[string]string{lupineServerEnv: LupineServerAnno, visibleDevicesEnv: VisibleDevicesAnnoPrefix + c.Name} {
+		src := effective[name].ValueFrom
+		if counts[name] != 1 || src == nil || src.FieldRef == nil || src.FieldRef.FieldPath != "metadata.annotations['"+key+"']" {
+			t.Errorf("%s has %d entries, effective value %q", name, counts[name], effective[name].Value)
+		}
+	}
+	if counts["NVIDIA_VISIBLE_DEVICES"] != 1 || effective["NVIDIA_VISIBLE_DEVICES"].Value != "void" || effective["JOB"].Value != "train" {
+		t.Error("client isolation or unrelated environment changed")
 	}
 }

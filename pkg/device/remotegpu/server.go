@@ -263,27 +263,28 @@ func (dev *RemoteGPUDevices) StartServer(ctx context.Context, clientPod *corev1.
 // A failed Bind call does not prove the pod is unbound: the binding may have
 // been stored and only the response lost. Unless a fresh read shows the pod
 // gone, replaced or still unbound, the server and its record are left to
-// ReconcileServers, which keeps them for a bound pod.
-func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.Pod) {
+// ReconcileServers, which keeps them for a bound pod, and StopServer reports
+// that the pod may be bound.
+func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.Pod) (maybeBound bool) {
 	c := client.GetClient()
 	namespace := os.Getenv(podNamespaceEnv)
 	if c == nil || namespace == "" || clientPod == nil || clientPod.UID == "" {
-		return
+		return false
 	}
 	fresh, err := c.CoreV1().Pods(clientPod.Namespace).Get(ctx, clientPod.Name, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		klog.ErrorS(err, "remotegpu: cannot tell whether the pod was bound, keeping its Lupine server", "pod", klog.KObj(clientPod))
-		return
+		return true
 	}
 	if err == nil && fresh.UID == clientPod.UID && fresh.Spec.NodeName != "" {
 		klog.InfoS("remotegpu: pod was bound despite the error, keeping its Lupine server", "pod", klog.KObj(clientPod))
-		return
+		return true
 	}
 	selector := metav1.ListOptions{LabelSelector: ServerClientLabel + "=" + string(clientPod.UID)}
 	servers, err := c.CoreV1().Pods(namespace).List(ctx, selector)
 	if err != nil {
 		klog.ErrorS(err, "remotegpu: failed to list Lupine servers", "pod", klog.KObj(clientPod))
-		return
+		return false
 	}
 	for i := range servers.Items {
 		deleteServer(ctx, c, &servers.Items[i])
@@ -291,11 +292,12 @@ func (dev *RemoteGPUDevices) StopServer(ctx context.Context, clientPod *corev1.P
 	records, err := c.CoreV1().ConfigMaps(namespace).List(ctx, selector)
 	if err != nil {
 		klog.ErrorS(err, "remotegpu: failed to list Lupine server records", "pod", klog.KObj(clientPod))
-		return
+		return false
 	}
 	for i := range records.Items {
 		forgetServer(ctx, c, &records.Items[i])
 	}
+	return false
 }
 
 // serverRecordKey is the ConfigMap key that holds a server's manifest.
@@ -358,6 +360,11 @@ func forgetServer(ctx context.Context, c kubernetes.Interface, record *corev1.Co
 //
 // Only the leader should call this.
 func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
+	// Unconfigured resource name means the feature is off, and the chart then
+	// grants no access to the records; do not poll the API.
+	if RemoteGPUResourceCount == "" {
+		return
+	}
 	c := client.GetClient()
 	namespace := os.Getenv(podNamespaceEnv)
 	if c == nil || namespace == "" {
@@ -445,6 +452,9 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		if pending[types.UID(server.Labels[ServerClientLabel])] && time.Since(server.CreationTimestamp.Time) < serverBindGrace {
 			continue
 		}
+		if dev.stillWanted(ctx, c, server) {
+			continue
+		}
 		deleteServer(ctx, c, server)
 	}
 
@@ -463,7 +473,7 @@ func (dev *RemoteGPUDevices) ReconcileServers(ctx context.Context) {
 		if _, ok := wanted[name]; ok || pending[types.UID(record.Labels[ServerClientLabel])] {
 			continue
 		}
-		if dev.stillWanted(ctx, c, namespace, record) {
+		if dev.stillWanted(ctx, c, record) {
 			continue
 		}
 		forgetServer(ctx, c, record)
@@ -517,10 +527,10 @@ func (dev *RemoteGPUDevices) withCurrentImages(server *corev1.Pod) *corev1.Pod {
 	return out
 }
 
-// stillWanted reports whether a fresh read of the record's client still calls
-// for the recorded server. Anything it cannot read counts as wanted.
-func (dev *RemoteGPUDevices) stillWanted(ctx context.Context, c kubernetes.Interface, namespace string, record *corev1.ConfigMap) bool {
-	ns, name, ok := strings.Cut(record.Annotations[serverClientAnno], "/")
+// stillWanted reads the client afresh for each deletion decision. Placement
+// can change between removing a server and forgetting its recovery record.
+func (dev *RemoteGPUDevices) stillWanted(ctx context.Context, c kubernetes.Interface, obj metav1.Object) bool {
+	ns, name, ok := strings.Cut(obj.GetAnnotations()[serverClientAnno], "/")
 	if !ok {
 		return false
 	}
@@ -529,17 +539,19 @@ func (dev *RemoteGPUDevices) stillWanted(ctx context.Context, c kubernetes.Inter
 		return false
 	}
 	if err != nil {
-		klog.ErrorS(err, "remotegpu: cannot read the client of a Lupine server record", "record", record.Name)
+		klog.ErrorS(err, "remotegpu: cannot read the client of a Lupine server", "server", obj.GetName())
 		return true
 	}
-	if string(pod.UID) != record.Labels[ServerClientLabel] || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+	if string(pod.UID) != obj.GetLabels()[ServerClientLabel] || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return false
 	}
 	if pod.Spec.NodeName == "" {
-		return true
+		// A pending bind keeps the record, but only holds the live server during grace.
+		server, live := obj.(*corev1.Pod)
+		return !live || time.Since(server.CreationTimestamp.Time) < serverBindGrace
 	}
-	server, err := serverPod(namespace, pod, dev.server)
-	return err == nil && server.Name == record.Name
+	server, err := serverPod(obj.GetNamespace(), pod, dev.server)
+	return err == nil && server.Name == obj.GetName()
 }
 
 // serverManifest is the part of a server that creates it again: its name,

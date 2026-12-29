@@ -550,9 +550,8 @@ func (dev *NvidiaGPUDevices) validateCores(ctr *corev1.Container) error {
 }
 
 func (dev *NvidiaGPUDevices) mutateContainerResource(ctr *corev1.Container) bool {
-	_, resourceNameOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]
-	if resourceNameOK {
-		return true
+	if count, resourceNameOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]; resourceNameOK {
+		return count.Sign() > 0
 	}
 
 	_, resourceCoresOK := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCoreName)]
@@ -588,10 +587,10 @@ func (dev *NvidiaGPUDevices) defaultExclusiveCoreIfNeeded(ctr *corev1.Container)
 	if qty, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryPercentageName)); ok {
 		pct, valid := qty.AsInt64()
 		exclusive = valid && pct == 100
-	} else if dev.config.ResourceMemoryName == "" {
-		exclusive = true
-	} else if _, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName)); !ok {
-		exclusive = true
+	} else if dev.config.DefaultMemory == 0 {
+		// With a default memory the container gets that amount, not the whole GPU.
+		_, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName))
+		exclusive = !ok
 	}
 
 	if !exclusive {
@@ -650,10 +649,18 @@ func assertNuma(annos map[string]string) bool {
 	return false
 }
 
+// AllowsOperatingMode reports whether a pod's nvidia.com/vgpu-mode annotation
+// lets it use a GPU in mode. Without the annotation, or with an empty value as
+// a template renders an unset one, every mode is allowed, as an empty
+// use-gputype or use-gpuuuid annotation sets no constraint either.
+func AllowsOperatingMode(annotations map[string]string, mode string) bool {
+	requested := strings.TrimSpace(annotations[AllocateMode])
+	return requested == "" || MatchesOperatingMode(requested, mode)
+}
+
 func (dev *NvidiaGPUDevices) checkType(annos map[string]string, d device.DeviceUsage, n device.ContainerDeviceRequest) (bool, bool) {
 	typeCheck := checkGPUtype(annos, d.Type)
-	mode, ok := annos[AllocateMode]
-	if ok && !MatchesOperatingMode(mode, d.Mode) {
+	if !AllowsOperatingMode(annos, d.Mode) {
 		typeCheck = false
 	}
 	if strings.Compare(n.Type, NvidiaGPUDevice) == 0 {
@@ -778,11 +785,10 @@ func (dev *NvidiaGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (de
 
 func (dev *NvidiaGPUDevices) CustomFilterRule(allocated *device.PodDevices, request device.ContainerDeviceRequest, toAllocate device.ContainerDevices, devusage *device.DeviceUsage, preferred []string) bool {
 	if devusage.Mode == MigMode {
-		occupied := occupiedMigPlacements(devusage.MigAllocationsInUse)
 		// Plan every slice of this container on this card together; reject only when no layout exists.
 		memories := queuedMigMemories(toAllocate, devusage.ID)
 		memories = append(memories, request.Memreq)
-		_, _, ok := planMigContainer(devusage.MigProfiles, occupied, memories, preferred)
+		_, _, ok := planMigOnCard(devusage, allocated, memories, preferred)
 		return ok
 	}
 	return true
@@ -801,10 +807,10 @@ func queuedMigMemories(toAllocate device.ContainerDevices, uuid string) []int64 
 
 // plannedMigProfile returns the profile a new slice of memory MB gets on dev when planned
 // together with the slices this container has already queued on it.
-func plannedMigProfile(dev *device.DeviceUsage, queued device.ContainerDevices, memory int64, preferred []string) (device.MigProfile, bool) {
+func plannedMigProfile(dev *device.DeviceUsage, allocated *device.PodDevices, queued device.ContainerDevices, memory int64, preferred []string) (device.MigProfile, bool) {
 	memories := queuedMigMemories(queued, dev.ID)
 	memories = append(memories, memory)
-	profiles, _, ok := planMigContainer(dev.MigProfiles, occupiedMigPlacements(dev.MigAllocationsInUse), memories, preferred)
+	profiles, _, ok := planMigOnCard(dev, allocated, memories, preferred)
 	if !ok {
 		return device.MigProfile{}, false
 	}
@@ -831,6 +837,33 @@ func migProfileForMemory(profiles []device.MigProfile, memory int64, preferred [
 		}
 	}
 	return device.MigProfile{}, false
+}
+
+// MigMemoryForPercentage returns the memory in MB a MIG profile needs to serve
+// percentage of a card. NVML reports a little less memory for a profile than its
+// share of the card, so a profile that holds enough of the card's memory slices
+// is accepted even when it is short of the plain share in MB.
+func MigMemoryForPercentage(profiles []device.MigProfile, totalmem, percentage int64) int64 {
+	memory := totalmem * percentage / 100
+	var placedSlices int64
+	for _, profile := range profiles {
+		for _, placement := range profile.Placements {
+			placedSlices = max(placedSlices, int64(placement.Start)+int64(placement.Size))
+		}
+	}
+	for _, profile := range migProfilesByMemory(profiles) {
+		if len(profile.Placements) == 0 || profile.MemoryMB <= 0 {
+			continue
+		}
+		size := int64(profile.Placements[0].Size)
+		// The missing memory is less than one slice, so rounding down gives the card's slice count.
+		// It comes out too low if a profile reports more than its share, but never below the placements.
+		cardSlices := max(totalmem*size/profile.MemoryMB, placedSlices)
+		if cardSlices > 0 && size*100 >= percentage*cardSlices {
+			return min(memory, profile.MemoryMB)
+		}
+	}
+	return memory
 }
 
 // selectMigCandidate picks the smallest covering profile that still has a free placement, and its best placement.
@@ -899,9 +932,89 @@ func planMigContainer(profiles []device.MigProfile, occupied []device.MigPlaceme
 	return nil, nil, false
 }
 
+// heldMigSlice is a slice that an init container of the pod keeps on a card.
+type heldMigSlice struct {
+	profile   device.MigProfile
+	placement device.MigPlacement
+}
+
+// heldMigSlices returns the slices of the pod on dev that are not in occupied,
+// smallest first. They belong to init containers: later containers get their
+// memory and cores back, but the device plugin keeps the slice until the pod ends.
+func heldMigSlices(dev *device.DeviceUsage, allocated *device.PodDevices, occupied []device.MigPlacement) []heldMigSlice {
+	if allocated == nil {
+		return nil
+	}
+	var held []heldMigSlice
+	for _, ctr := range (*allocated)[NvidiaGPUDevice] {
+		for _, row := range ctr {
+			if row.UUID != dev.ID {
+				continue
+			}
+			name, _ := row.CustomInfo[MigProfileCustomInfo].(string)
+			placement, _ := row.CustomInfo[MigPlacementCustomInfo].(device.MigPlacement)
+			profile, ok := findMigProfile(dev.MigProfiles, name)
+			// Containers that share a slice have a row each.
+			if !ok || slices.Contains(occupied, placement) {
+				continue
+			}
+			occupied = append(occupied, placement)
+			held = append(held, heldMigSlice{profile: profile, placement: placement})
+		}
+	}
+	sort.SliceStable(held, func(i, j int) bool { return held[i].profile.MemoryMB < held[j].profile.MemoryMB })
+	return held
+}
+
+// planMigOnCard plans one container's slices on dev around the slices held for
+// the pod's init containers. A held slice can be used again as it is, but no
+// other slice can overlap it.
+func planMigOnCard(dev *device.DeviceUsage, allocated *device.PodDevices, memories []int64, preferred []string) ([]device.MigProfile, []device.MigPlacement, bool) {
+	occupied := occupiedMigPlacements(dev.MigAllocationsInUse)
+	held := heldMigSlices(dev, allocated, occupied)
+	if len(held) == 0 {
+		return planMigContainer(dev.MigProfiles, occupied, memories, preferred)
+	}
+	for _, h := range held {
+		occupied = append(occupied, h.placement)
+	}
+
+	// Reuse a held slice of the profile the request gets anyway. If the others
+	// find no free placement then, reuse every held slice that is large enough.
+	for _, anyProfile := range []bool{false, true} {
+		chosen := make([]device.MigProfile, len(memories))
+		placements := make([]device.MigPlacement, len(memories))
+		unused := slices.Clone(held)
+		var rest []int
+		var restMemories []int64
+		for i, memory := range memories {
+			wanted, _ := migProfileForMemory(dev.MigProfiles, memory, preferred)
+			h := slices.IndexFunc(unused, func(a heldMigSlice) bool {
+				return a.profile.Name == wanted.Name || anyProfile && a.profile.MemoryMB >= memory
+			})
+			if h < 0 {
+				rest = append(rest, i)
+				restMemories = append(restMemories, memory)
+				continue
+			}
+			chosen[i], placements[i] = unused[h].profile, unused[h].placement
+			unused = slices.Delete(unused, h, h+1)
+		}
+		restChosen, restPlacements, ok := planMigContainer(dev.MigProfiles, occupied, restMemories, preferred)
+		if !ok {
+			continue
+		}
+		for r, i := range rest {
+			chosen[i], placements[i] = restChosen[r], restPlacements[r]
+		}
+		return chosen, placements, true
+	}
+	return nil, nil, false
+}
+
 // recordMigPlans stores the jointly planned profile and placement on each tentative slice so AddResourceUsage commits that layout.
 // Slices on a card with no joint plan have any stale plan removed.
-func recordMigPlans(devices []*device.DeviceUsage, tentative device.ContainerDevices, preferred []string) {
+func recordMigPlans(devices []*device.DeviceUsage, allocated *device.PodDevices, tentative device.ContainerDevices, preferred []string) {
 	usageByID := make(map[string]*device.DeviceUsage, len(devices))
 	for _, dev := range devices {
 		if dev.Mode == MigMode {
@@ -926,7 +1039,7 @@ func recordMigPlans(devices []*device.DeviceUsage, tentative device.ContainerDev
 		for i, idx := range indices {
 			memories[i] = tentative[idx].Usedmem
 		}
-		profiles, placements, ok := planMigContainer(usage.MigProfiles, occupiedMigPlacements(usage.MigAllocationsInUse), memories, preferred)
+		profiles, placements, ok := planMigOnCard(usage, allocated, memories, preferred)
 		for i, idx := range indices {
 			ctr := &tentative[idx]
 			if !ok {
@@ -941,6 +1054,7 @@ func recordMigPlans(devices []*device.DeviceUsage, tentative device.ContainerDev
 			}
 			ctr.CustomInfo[MigProfileCustomInfo] = profiles[i].Name
 			ctr.CustomInfo[MigPlacementCustomInfo] = placements[i]
+			ctr.Usedmem, ctr.Usedcores = profiles[i].MemoryMB, profiles[i].Core
 		}
 	}
 }
@@ -1009,8 +1123,20 @@ func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[s
 	return common.CordonedDevices(annotations)
 }
 
+// PodAcceptsDevice reports whether the pod's type, mode and UUID annotations
+// allow the GPU, as Fit checks them.
+func (nv *NvidiaGPUDevices) PodAcceptsDevice(pod *corev1.Pod, dev *device.DeviceUsage) bool {
+	found, _ := nv.checkType(pod.GetAnnotations(), *dev, device.ContainerDeviceRequest{Type: NvidiaGPUDevice})
+	return found && device.CheckUUID(pod.GetAnnotations(), dev.ID, GPUUseUUID, GPUNoUseUUID, nv.CommonWord())
+}
+
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	fit, result, reason := nv.fit(devices, request, pod, nodeInfo, allocated)
+	// The final MIG plan can give a slice a larger profile than the quota check in fit saw.
+	hasMigPlan := func(d device.ContainerDevice) bool { return d.CustomInfo[MigProfileCustomInfo] != nil }
+	if fit && slices.ContainsFunc(result[request.Type], hasMigPlan) && !fitQuotaForDevices(pod, result[request.Type], allocated, request.Type) {
+		return false, result, common.GenReason(map[string]int{common.ResourceQuotaNotFit: 1}, len(devices))
+	}
 	if fit || request.Nums < 2 || util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyTopology) {
 		return fit, result, reason
 	}
@@ -1063,6 +1189,8 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	k := request
 	originReq := k.Nums
 	prevnuma := -1
+	numaPartialCount := 0
+	usableCount := 0
 	klog.InfoS("Allocating device for container request", "pod", klog.KObj(pod), "card request", k)
 	var tmpDevs map[string]device.ContainerDevices
 	tmpDevs = make(map[string]device.ContainerDevices)
@@ -1118,7 +1246,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 		if numa && !needTopology && prevnuma != dev.Numa {
 			if k.Nums != originReq {
-				reason[common.NumaNotFit] += len(tmpDevs[k.Type])
+				numaPartialCount += len(tmpDevs[k.Type])
 				klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", dev.ID, "k.nums", k.Nums, "numa", numa, "prevnuma", prevnuma, "device numa", dev.Numa)
 			}
 			k.Nums = originReq
@@ -1128,6 +1256,20 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if !device.CheckUUID(pod.GetAnnotations(), dev.ID, GPUUseUUID, GPUNoUseUUID, nv.CommonWord()) {
 			reason[common.CardUUIDMismatch]++
 			klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", dev.ID, "current device info is:", *dev)
+			continue
+		}
+		if !mpsV3ModeFitsCard(pod, dev) {
+			reason[common.CardMPSV3Incompatible]++
+			continue
+		}
+		if dev.Count <= dev.Used {
+			reason[common.CardTimeSlicingExhausted]++
+			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used)
+			continue
+		}
+		if isMutex && dev.Used > 0 {
+			reason[common.ExclusiveDeviceAllocateConflict]++
+			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
 		}
 		selected := tmpDevs[k.Type]
@@ -1145,19 +1287,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if dev.Mode == CgroupMode && !UsesMPSV3Compute(dev) {
 			coresreq = 0
 		}
-		klog.V(4).InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
+		if klogV := klog.V(4); klogV.Enabled() {
+			klogV.InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
+		}
 
 		memreq := int64(0)
-		if dev.Count <= dev.Used {
-			reason[common.CardTimeSlicingExhausted]++
-			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used)
-			continue
-		}
-		if isMutex && dev.Used > 0 {
-			reason[common.ExclusiveDeviceAllocateConflict]++
-			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
-			continue
-		}
 		if coresreq > 100 || coresreq < 0 {
 			klog.ErrorS(nil, "core limit out of range (must be 0-100)", "pod", klog.KObj(pod), "device", dev.ID, "coresreq", coresreq)
 			reason[common.CardInsufficientCore]++
@@ -1169,6 +1303,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		if k.MemPercentagereq != 101 && k.Memreq == 0 {
 			//This incurs an issue
 			memreq = dev.Totalmem * k.MemPercentagereq / 100
+			if dev.Mode == MigMode {
+				memreq = MigMemoryForPercentage(dev.MigProfiles, dev.Totalmem, k.MemPercentagereq)
+			}
 		}
 		// A MIG slice is booked and charged its profile's capacity, not the raw request, so resolve
 		// the profile before the quota check and keep it on the tentative slice.
@@ -1187,13 +1324,16 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			}
 		}
 		if dev.Mode == MigMode {
-			profile, ok := plannedMigProfile(dev, tmpDevs[k.Type], memreq, preferred)
+			profile, ok := plannedMigProfile(dev, allocated, tmpDevs[k.Type], memreq, preferred)
 			if !ok {
 				reason[common.CardMigTopologyInfeasible]++
 				klog.V(5).InfoS(common.CardMigTopologyInfeasible, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "allocations", dev.MigAllocationsInUse)
 				continue
 			}
 			usedmem, usedcores = profile.MemoryMB, profile.Core
+			// The profile is chosen by memory and fixes the cores, so gpucores must not
+			// refuse the pod while a placement is free.
+			coresreq = 0
 		}
 		// topology mode collects more candidates than it allocates, so a candidate is
 		// checked alone here and the chosen combination is checked as a whole below
@@ -1252,7 +1392,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 
 		if k.Nums > 0 {
-			klog.V(5).InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			if klogV := klog.V(5); klogV.Enabled() {
+				klogV.InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			}
 			if !needTopology {
 				k.Nums--
 			}
@@ -1281,10 +1423,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				}
 			}
 			tmpDevs[k.Type] = append(tmpDevs[k.Type], entry)
+			usableCount++
 		}
 		if k.Nums == 0 && !needTopology {
 			klog.V(4).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs)
-			recordMigPlans(devices, tmpDevs[k.Type], preferred)
+			recordMigPlans(devices, allocated, tmpDevs[k.Type], preferred)
 			return true, tmpDevs, ""
 		}
 		if dev.Mode == "mig" {
@@ -1354,7 +1497,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 					}
 					tmpDevs[k.Type] = lowestDevices
 					klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "worst device", lowestDevices)
-					recordMigPlans(devices, tmpDevs[k.Type], preferred)
+					recordMigPlans(devices, allocated, tmpDevs[k.Type], preferred)
 					return true, tmpDevs, ""
 				}
 			} else {
@@ -1388,7 +1531,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 					combination := computeBestCombination(nodeInfo, quotaFit, idle)
 					tmpDevs[k.Type] = combination
 					klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "best device combination", tmpDevs)
-					recordMigPlans(devices, tmpDevs[k.Type], preferred)
+					recordMigPlans(devices, allocated, tmpDevs[k.Type], preferred)
 					return true, tmpDevs, ""
 				}
 				if len(tmpDevs[k.Type]) >= int(originReq) {
@@ -1412,7 +1555,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				}
 				tmpDevs[k.Type] = candidates[k.Type]
 				klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs)
-				recordMigPlans(devices, tmpDevs[k.Type], preferred)
+				recordMigPlans(devices, allocated, tmpDevs[k.Type], preferred)
 				return true, tmpDevs, ""
 			}
 			if len(candidates[k.Type]) > int(originReq) {
@@ -1442,12 +1585,20 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 					tmpDevs[k.Type] = combination
 					klog.V(5).InfoS("device allocate success", "pod", klog.KObj(pod), "best device combination", tmpDevs)
 				}
-				recordMigPlans(devices, tmpDevs[k.Type], preferred)
+				recordMigPlans(devices, allocated, tmpDevs[k.Type], preferred)
 				return true, tmpDevs, ""
 			}
 		}
 	}
-	if len(tmpDevs[k.Type]) > 0 {
+	if !needTopology && numaPartialCount > 0 {
+		if usableCount >= int(originReq) {
+			reason[common.NumaNotFit] += numaPartialCount
+		} else if usableCount > 0 {
+			reason[common.AllocatedCardsInsufficientRequest] = usableCount
+			klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", usableCount)
+		}
+	}
+	if _, ok := reason[common.AllocatedCardsInsufficientRequest]; !ok && len(tmpDevs[k.Type]) > 0 {
 		reason[common.AllocatedCardsInsufficientRequest] = len(tmpDevs[k.Type])
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
 	}
@@ -1469,6 +1620,7 @@ func (dev *NvidiaGPUDevices) GetResourceNames() device.ResourceNames {
 		ResourceCountName:  dev.config.ResourceCountName,
 		ResourceMemoryName: dev.config.ResourceMemoryName,
 		ResourceCoreName:   dev.config.ResourceCoreName,
+		ExtraResourceNames: [2]string{dev.config.ResourceMemoryPercentageName, dev.config.ResourcePriority},
 		MemoryFactor:       dev.config.MemoryFactor,
 	}
 }

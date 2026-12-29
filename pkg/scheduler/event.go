@@ -19,6 +19,7 @@ package scheduler
 import (
 	"fmt"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 
 	corev1 "k8s.io/api/core/v1"
@@ -54,6 +55,14 @@ const (
 	// EventReasonAllocationDecodeFailed indicates that a live Pod allocation
 	// annotation could not be decoded during scheduler accounting.
 	EventReasonAllocationDecodeFailed = "AllocationDecodeFailed"
+
+	// EventReasonReservationHeld indicates that a GPUReservation is held.
+	EventReasonReservationHeld = "ReservationHeld"
+	// EventReasonReservationReleased indicates that a GPUReservation was released.
+	EventReasonReservationReleased = "ReservationReleased"
+
+	// EventReasonQuotaKeyNotEnforced indicates that a ResourceQuota has a device key that neither HAMi nor Kubernetes enforces.
+	EventReasonQuotaKeyNotEnforced = "QuotaKeyNotEnforced"
 )
 
 func (s *Scheduler) addAllEventHandlers() {
@@ -112,6 +121,42 @@ func (s *Scheduler) recordAllocationDecodeFailureEvent(pod *corev1.Pod, nodeName
 	}
 	s.eventRecorder.Eventf(pod, corev1.EventTypeWarning, EventReasonAllocationDecodeFailed,
 		"Failed to decode HAMi allocated-device annotations for node %q: %v", nodeName, decodeErr)
+}
+
+// recordReservationPhaseEvent emits an event on the GPUReservation when its
+// phase transitions to Held or Released.
+func (s *Scheduler) recordReservationPhaseEvent(r *gpuReservation, status gpuReservationStatus) {
+	if r == nil || s.eventRecorder == nil {
+		return
+	}
+	ref := &corev1.ObjectReference{
+		APIVersion: "hami.io/v1alpha1",
+		Kind:       "GPUReservation",
+		Namespace:  r.Namespace,
+		Name:       r.Name,
+		UID:        r.UID,
+	}
+	switch status.Phase {
+	case reservationHeld:
+		s.eventRecorder.Event(ref, corev1.EventTypeNormal, EventReasonReservationHeld, "GPU reservation is held")
+	case reservationReleased:
+		s.eventRecorder.Event(ref, corev1.EventTypeNormal, EventReasonReservationReleased, status.Message)
+	}
+}
+
+// recordUnenforcedQuotaEvents warns on the ResourceQuota about each device key that limits nothing.
+func (s *Scheduler) recordUnenforcedQuotaEvents(quota *corev1.ResourceQuota) {
+	if quota == nil || s.eventRecorder == nil {
+		return
+	}
+	for _, limit := range device.UnenforcedLimits(quota) {
+		hint := "HAMi enforces only device memory and core resources"
+		if limit.Count {
+			hint = fmt.Sprintf("use requests.%s to limit the device count", limit.Resource)
+		}
+		s.eventRecorder.Eventf(quota, corev1.EventTypeWarning, EventReasonQuotaKeyNotEnforced,
+			"limits.%s is not enforced; %s", limit.Resource, hint)
+	}
 }
 
 func (s *Scheduler) recordScheduleFilterResultEvent(pod *corev1.Pod, eventReason string, successMsg string, schedulerErr error) {

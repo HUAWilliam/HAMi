@@ -50,6 +50,8 @@ jobs:
           persist-credentials: false
       - name: Test shared E2E runner cleanup
         run: bash hack/test-e2e-cleanup.sh
+      - name: Test Helm installer cleanup
+        run: bash hack/test-util.sh
 
       - name: install Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -64,6 +66,8 @@ jobs:
         with:
           version: v2.15.0
           install-mode: goinstall
+      - name: Compile RemoteGPU envtest benchmark
+        run: go test -tags envtest ./pkg/device/remotegpu -run '^$'
       - name: import alias
         run: hack/verify-import-aliases.sh
 
@@ -133,7 +137,7 @@ jobs:
         # Prevent running from the forked repository that doesn't need to upload coverage.
         # In addition, running on the forked repository would fail as missing the necessary secret.
         if: ${{ github.repository == 'Project-HAMi/HAMi' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           # Even though token upload token is not required for public repos,
           # but adding a token might increase successful uploads as per:
