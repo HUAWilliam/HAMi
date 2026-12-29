@@ -21,6 +21,14 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: 'duplicate device commonWord "NVIDIA"'
+  - it: rejects a collision with the built-in PPU backend
+    set:
+      devices.iluvatar.enabled: true
+      devices.iluvatar.configs:
+        - commonWord: PPU
+    asserts:
+      - failedTemplate:
+          errorMessage: 'duplicate device commonWord "PPU"'
   - it: rejects duplicates across enabled vendors
     set:
       devices.ascend.enabled: true

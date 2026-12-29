@@ -9,7 +9,7 @@
   {{- fail (printf "invalid device-config.yaml: %s" $deviceConfig.Error) -}}
 {{- end -}}
 {{- $seen := dict -}}
-{{- range (list "NVIDIA" "MLU" "HCU" "GCU" "Enflame" "Mthreads" "Metax-GPU" "Metax-SGPU" "kunlun" "XPU" "AWSNeuron" "AMD" "Vastai" "Biren" "Tecorigin" "GoogleTPU" "RemoteGPU") -}}
+{{- range (list "NVIDIA" "MLU" "HCU" "GCU" "Enflame" "Mthreads" "Metax-GPU" "Metax-SGPU" "kunlun" "XPU" "AWSNeuron" "AMD" "Vastai" "Biren" "Tecorigin" "GoogleTPU" "RemoteGPU" "PPU") -}}
   {{- $_ := set $seen . true -}}
 {{- end -}}
 {{- $enabled := dict "ascend" .Values.devices.ascend.enabled "iluvatar" .Values.devices.iluvatar.enabled -}}
